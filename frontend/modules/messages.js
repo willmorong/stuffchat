@@ -1,5 +1,5 @@
 import { store } from './store.js';
-import { apiFetch } from './api.js';
+import { apiBlobFetch, apiFetch } from './api.js';
 
 window.addEventListener('DOMContentLoaded', () => {
     const btnCancelReply = $('#btnCancelReply');
@@ -161,6 +161,9 @@ function renderAttachment(message) {
     const isVideo = videoExts.includes(ext);
     const isAudio = audioExts.includes(ext);
     const isMedia = isImage || isVideo || isAudio;
+    const previewPath = message.id && ['png', 'jpg', 'jpeg'].includes(ext)
+        ? `/api/messages/${encodeURIComponent(message.id)}/preview`
+        : null;
 
     // If we have filename and it's not media, render card immediately.
     if (message.filename && !isMedia) {
@@ -175,15 +178,50 @@ function renderAttachment(message) {
     const tryImage = () =>
         new Promise((resolve, reject) => {
             const img = new Image();
+            let settled = false;
+            let objectUrl = null;
+            let triedOriginal = false;
+            const fail = () => {
+                if (settled) return;
+                settled = true;
+                if (objectUrl) URL.revokeObjectURL(objectUrl);
+                reject();
+            };
             img.alt = filename;
             img.onload = () => {
+                if (settled) return;
+                settled = true;
                 const ph = box.querySelector('.attachment-placeholder');
                 if (ph) ph.remove();
                 resolve(img);
             };
-            img.onerror = reject;
-            img.src = url;
-            setTimeout(reject, 10000);
+            img.onerror = () => {
+                if (previewPath && objectUrl && !triedOriginal) {
+                    URL.revokeObjectURL(objectUrl);
+                    objectUrl = null;
+                    triedOriginal = true;
+                    img.src = url;
+                    return;
+                }
+                fail();
+            };
+            if (previewPath) {
+                apiBlobFetch(previewPath)
+                    .then((blob) => {
+                        if (settled) return;
+                        objectUrl = URL.createObjectURL(blob);
+                        img.src = objectUrl;
+                        setTimeout(() => {
+                            if (objectUrl) URL.revokeObjectURL(objectUrl);
+                        }, 60000);
+                    })
+                    .catch(() => {
+                        if (!settled) img.src = url;
+                    });
+            } else {
+                img.src = url;
+            }
+            setTimeout(fail, 10000);
         });
 
     const createMedia = (tag) => new Promise((resolve, reject) => {

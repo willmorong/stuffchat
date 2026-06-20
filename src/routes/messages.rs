@@ -1,6 +1,7 @@
 use crate::{
     admin_log,
     auth::AuthUser,
+    config::Config,
     db::Db,
     errors::ApiError,
     models::role::PERM_POST_MESSAGES,
@@ -666,6 +667,66 @@ pub async fn get_message(
     } else {
         Err(ApiError::NotFound)
     }
+}
+
+pub async fn get_message_preview(
+    cfg: web::Data<Config>,
+    db: web::Data<Db>,
+    user: AuthUser,
+    path: web::Path<String>,
+) -> Result<HttpResponse, ApiError> {
+    let id = path.into_inner();
+    let row = sqlx::query(
+        "SELECT m.channel_id, f.id AS file_id, f.stored_name, f.mime_type
+         FROM messages m
+         INNER JOIN files f ON f.id = m.file_id
+         WHERE m.id = ? AND m.deleted_at IS NULL",
+    )
+    .bind(&id)
+    .fetch_optional(&db.0)
+    .await?;
+    let row = row.ok_or(ApiError::NotFound)?;
+    let channel_id: String = row.get("channel_id");
+
+    let membership =
+        sqlx::query("SELECT can_read FROM channel_members WHERE channel_id = ? AND user_id = ?")
+            .bind(&channel_id)
+            .bind(&user.user_id)
+            .fetch_optional(&db.0)
+            .await?;
+    let membership = membership.ok_or(ApiError::Forbidden)?;
+    if membership.get::<i64, _>("can_read") == 0 {
+        return Err(ApiError::Forbidden);
+    }
+
+    let file_id: String = row.get("file_id");
+    let mime_type: Option<String> = row.get("mime_type");
+    if !crate::thumbnail::is_thumbnail_source_mime(mime_type.as_deref()) {
+        return Err(ApiError::NotFound);
+    }
+
+    let thumbnail_path = crate::thumbnail::thumbnail_path(&cfg, &file_id);
+    if !thumbnail_path.exists() {
+        let stored_name: String = row.get("stored_name");
+        let source_path = std::path::Path::new(&cfg.uploads_dir).join(stored_name);
+        let bytes = std::fs::read(source_path).map_err(|err| {
+            log::error!("failed to read thumbnail source for message {id}: {err:?}");
+            ApiError::NotFound
+        })?;
+        crate::thumbnail::create_thumbnail_file(&cfg, &file_id, mime_type.as_deref(), &bytes)?;
+    }
+
+    let bytes = std::fs::read(thumbnail_path).map_err(|err| {
+        log::error!("failed to read thumbnail for message {id}: {err:?}");
+        ApiError::Internal
+    })?;
+    Ok(HttpResponse::Ok()
+        .content_type(crate::thumbnail::THUMBNAIL_MIME_TYPE)
+        .insert_header((
+            actix_web::http::header::CACHE_CONTROL,
+            "public, max-age=31536000, immutable",
+        ))
+        .body(bytes))
 }
 
 #[derive(Deserialize)]

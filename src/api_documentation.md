@@ -83,6 +83,7 @@ All endpoints below require `Authorization: Bearer <access_token>` header.
 - `GET /api/messages/search`: Search messages across readable channels. Query: `?q=<query>&tz=<offset>&limit=25&cursor=<token>` (cursor optional, `tz` required for date-only modifiers).
 - `GET /api/messages/{id}`: Get message by ID.
 - `GET /api/messages/{id}/context`: Load a window of messages around a specific message. Query: `?before=30&after=20`.
+- `GET /api/messages/{id}/preview`: Get an AVIF thumbnail for a PNG/JPEG image attachment. Returns `image/avif` resized to fit within 800x800 while preserving aspect ratio.
 - `PATCH /api/messages/{id}`: Edit message. Body: `{ "content": "..." }`
 - `DELETE /api/messages/{id}`: Delete message.
 - `POST /api/messages/{id}/flag`: Flag a message for admin review. Creates an admin log entry containing the message text snapshot at flag time, the message sender, and the flagging user.
@@ -320,6 +321,8 @@ Returned by `POST /api/auth/register`, `/login`, `/refresh`:
   ]
 }
 ```
+
+**`GET /api/messages/{id}/preview`** - Returns `200 OK` with `Content-Type: image/avif` for readable messages with PNG/JPEG image attachments. Returns `404` when the message has no supported image attachment.
 
 **`PATCH /api/messages/{id}`**, **`DELETE /api/messages/{id}`**, **`POST /api/messages/{id}/flag`** — Return `200 OK` with an empty body.
 ### Reactions

@@ -11,5 +11,6 @@ pub mod permissions;
 pub mod push;
 pub mod routes;
 pub mod shareplay;
+pub mod thumbnail;
 pub mod utils;
 pub mod ws;

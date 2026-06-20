@@ -115,6 +115,10 @@ fn configure_api(cfg: &mut web::ServiceConfig, _bridge_enabled: bool) {
         web::get().to(messages_routes::get_message_context),
     )
     .route(
+        "/messages/{id}/preview",
+        web::get().to(messages_routes::get_message_preview),
+    )
+    .route(
         "/messages/{id}",
         web::get().to(messages_routes::get_message),
     )

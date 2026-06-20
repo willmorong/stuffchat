@@ -112,6 +112,7 @@ pub async fn save_file_bytes(
     let path = std::path::Path::new(&cfg.uploads_dir).join(&stored_name);
     let mut f = std::fs::File::create(&path).map_err(|_| ApiError::Internal)?;
     f.write_all(data).map_err(|_| ApiError::Internal)?;
+    crate::thumbnail::create_thumbnail_file(cfg, &id, mime_type, data)?;
 
     sqlx::query("INSERT INTO files(id, user_id, original_name, stored_name, mime_type, size_bytes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
         .bind(&id)

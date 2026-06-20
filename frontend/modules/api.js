@@ -58,6 +58,19 @@ export async function apiFetch(path, opts = {}, retry = true) {
     throw new Error(errMsg + ' (' + res.status + ')');
 }
 
+export async function apiBlobFetch(path, opts = {}, retry = true) {
+    if (!store.baseUrl) throw new Error('Base URL not set');
+    const headers = new Headers(opts.headers || {});
+    if (store.accessToken) headers.set('Authorization', 'Bearer ' + store.accessToken);
+    const res = await fetch(store.baseUrl + path, { ...opts, headers });
+    if (res.ok) return res.blob();
+    if (res.status === 401 && retry && store.refreshTokenId && store.refreshToken) {
+        const ok = await refreshTokens();
+        if (ok) return apiBlobFetch(path, opts, false);
+    }
+    throw new Error('Request failed (' + res.status + ')');
+}
+
 export async function checkServer(url) {
     try {
         const res = await fetch(url + '/api/health');

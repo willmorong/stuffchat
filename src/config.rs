@@ -71,6 +71,10 @@ impl Config {
             final_cfg.jwt_secret = Some(uuid::Uuid::new_v4().to_string());
         }
         std::fs::create_dir_all(&final_cfg.uploads_dir).expect("create uploads dir");
+        std::fs::create_dir_all(
+            Path::new(&final_cfg.uploads_dir).join(crate::thumbnail::THUMBNAIL_DIR_NAME),
+        )
+        .expect("create thumbnails dir");
         final_cfg
     }
 
