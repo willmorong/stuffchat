@@ -215,7 +215,8 @@ export function bindSettingsEvents() {
         try {
             await changeMyPassword(cur, nw);
             $('#curPwd').value = ''; $('#newPwd').value = '';
-            alert('Password changed.');
+            alert('Password changed. Please sign in again.');
+            window.location.reload();
         } catch (e) { alert('Change failed: ' + e.message); }
     });
 

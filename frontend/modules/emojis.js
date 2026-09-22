@@ -1,5 +1,5 @@
 import { store } from './store.js';
-import { apiFetch } from './api.js';
+import { apiFetch, apiFormFetch } from './api.js';
 import { $, el } from './utils.js';
 
 /**
@@ -25,17 +25,10 @@ export async function uploadEmoji(name, file) {
     fd.append('name', name);
     fd.append('file', file);
 
-    const res = await fetch(store.baseUrl + '/api/emojis', {
+    await apiFormFetch('/api/emojis', {
         method: 'POST',
-        headers: store.accessToken ? { 'Authorization': 'Bearer ' + store.accessToken } : {},
         body: fd
     });
-
-    if (!res.ok) {
-        let msg = 'Emoji upload failed';
-        try { const d = await res.json(); if (d.error) msg = d.error; } catch { }
-        throw new Error(msg);
-    }
 
     await fetchEmojis();
 }

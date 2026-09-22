@@ -2,7 +2,10 @@ use super::server::{
     Broadcast, ChatServer, Connect, DirectSignal, Disconnect, Join, Leave, SharePlayAction,
 };
 use crate::{auth, config::Config, db::Db, models::role::PERM_JOIN_VOICE, permissions};
-use actix::{Actor, ActorContext, Addr, AsyncContext, Handler, Message, StreamHandler, WrapFuture};
+use actix::{
+    Actor, ActorContext, ActorFutureExt, Addr, AsyncContext, Handler, Message, StreamHandler,
+    WrapFuture,
+};
 use actix_web::{Error, HttpRequest, HttpResponse, web};
 use actix_web_actors::ws;
 use chrono::Utc;
@@ -28,6 +31,14 @@ pub async fn ws_route(
         None => return Err(actix_web::error::ErrorUnauthorized("missing token")),
     };
     let user_id = claims.sub;
+    if let Some(session_id) = claims.sid.as_deref() {
+        if !auth::is_session_active(&db, &user_id, session_id)
+            .await
+            .map_err(|_| actix_web::error::ErrorUnauthorized("inactive session"))?
+        {
+            return Err(actix_web::error::ErrorUnauthorized("inactive session"));
+        }
+    }
     let _ = sqlx::query(
         "INSERT INTO presence(user_id, last_heartbeat, status, updated_at)
          VALUES (?, ?, 'online', ?)
@@ -44,6 +55,8 @@ pub async fn ws_route(
         joined: None,
         voice_channel: None,
         db: db.get_ref().clone(),
+        token_expires_at: claims.exp as i64,
+        auth_session_id: claims.sid,
     };
     let (addr, resp) = ws::WsResponseBuilder::new(session, &req, stream).start_with_addr()?;
 
@@ -67,6 +80,8 @@ pub struct WsSession {
     pub joined: Option<String>,
     pub voice_channel: Option<String>,
     pub db: Db,
+    pub token_expires_at: i64,
+    pub auth_session_id: Option<String>,
 }
 
 impl Actor for WsSession {
@@ -78,6 +93,31 @@ impl Actor for WsSession {
             session_id: self.session_id.clone(),
             addr: ctx.address(),
         });
+        let seconds_left = (self.token_expires_at - Utc::now().timestamp()).max(0) as u64;
+        ctx.run_later(
+            std::time::Duration::from_secs(seconds_left),
+            |_actor, ctx| ctx.stop(),
+        );
+        if self.auth_session_id.is_some() {
+            ctx.run_interval(std::time::Duration::from_secs(15), |actor, ctx| {
+                let db = actor.db.clone();
+                let user_id = actor.user_id.clone();
+                let session_id = actor.auth_session_id.clone().expect("checked session id");
+                ctx.spawn(
+                    async move {
+                        auth::is_session_active(&db, &user_id, &session_id)
+                            .await
+                            .unwrap_or(false)
+                    }
+                    .into_actor(actor)
+                    .map(|active, _actor, ctx| {
+                        if !active {
+                            ctx.stop();
+                        }
+                    }),
+                );
+            });
+        }
     }
     fn stopped(&mut self, ctx: &mut Self::Context) {
         log::info!("WsSession stopped: user_id={}", self.user_id);

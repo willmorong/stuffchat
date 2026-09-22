@@ -1,5 +1,5 @@
 import { store } from './store.js';
-import { apiBlobFetch, apiFetch } from './api.js';
+import { apiBlobFetch, apiFetch, apiUploadWithProgress } from './api.js';
 
 window.addEventListener('DOMContentLoaded', () => {
     const btnCancelReply = $('#btnCancelReply');
@@ -810,7 +810,7 @@ export function hideAttachmentPreview() {
 }
 
 export async function sendMessage() {
-    connectWs(); // Ensure we are connected
+    await connectWs(); // This may refresh an access token before an upload.
     const content = $('#msgInput').value.trim();
     const fileInput = $('#attachFile');
     let file_id = null;
@@ -824,14 +824,7 @@ export async function sendMessage() {
         fd.append('file', fileToUpload);
 
         try {
-            const data = await new Promise((resolve, reject) => {
-                const xhr = new XMLHttpRequest();
-                xhr.open('POST', store.baseUrl + '/api/files');
-                if (store.accessToken) {
-                    xhr.setRequestHeader('Authorization', 'Bearer ' + store.accessToken);
-                }
-
-                xhr.upload.onprogress = (e) => {
+            const data = await apiUploadWithProgress('/api/files', fd, (e) => {
                     if (e.lengthComputable) {
                         const pct = (e.loaded / e.total) * 100;
                         const preview = $('#attachmentPreview');
@@ -839,28 +832,6 @@ export async function sendMessage() {
                             preview.style.backgroundImage = `linear-gradient(90deg, var(--glass-strong) ${pct}%, var(--glass) ${pct}%)`;
                         }
                     }
-                };
-
-                xhr.onload = () => {
-                    if (xhr.status >= 200 && xhr.status < 300) {
-                        try {
-                            const res = JSON.parse(xhr.responseText);
-                            resolve(res);
-                        } catch (e) {
-                            reject(new Error('Invalid response'));
-                        }
-                    } else {
-                        let msg = 'File upload failed';
-                        try {
-                            const d = JSON.parse(xhr.responseText);
-                            if (d.error) msg = d.error;
-                        } catch { }
-                        reject(new Error(msg));
-                    }
-                };
-
-                xhr.onerror = () => reject(new Error('Network error during upload'));
-                xhr.send(fd);
             });
 
             file_id = data.file_id;

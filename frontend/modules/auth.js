@@ -1,5 +1,5 @@
 import { store } from './store.js';
-import { apiFetch, saveTokens, checkServer } from './api.js';
+import { apiFetch, saveTokens, clearTokens, refreshTokens, checkServer } from './api.js';
 import { $, setIf, textIf } from './utils.js';
 import { connectWs } from './socket.js';
 import { loadMe } from './users.js';
@@ -79,16 +79,19 @@ export async function doRegister(username, email, password) {
     }
 }
 
-export async function logout(silent = false) {
+export async function logout(silent = false, revokeRemote = true) {
     try {
-        if (store.refreshTokenId) {
-            await apiFetch('/api/auth/logout', { method: 'POST', body: JSON.stringify({ refresh_token_id: store.refreshTokenId }) });
+        if (revokeRemote && store.refreshTokenId) {
+            await refreshTokens({ reconnectWs: false });
+            await fetch(store.baseUrl + '/api/auth/logout', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + store.accessToken },
+                body: JSON.stringify({ refresh_token_id: store.refreshTokenId })
+            });
         }
     } catch (e) { if (!silent) alert('Logout error: ' + e.message); }
-    localStorage.removeItem('stuffchat.access_token');
-    localStorage.removeItem('stuffchat.refresh_token_id');
-    localStorage.removeItem('stuffchat.refresh_token');
-    store.accessToken = ''; store.refreshTokenId = ''; store.refreshToken = ''; store.user = null;
+    clearTokens();
+    store.user = null;
     if (store.ws) { try { store.ws.close(); } catch { } store.ws = null; }
     $('#appView').style.display = 'none';
     $('#authView').style.display = 'flex';

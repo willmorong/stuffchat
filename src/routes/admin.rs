@@ -176,12 +176,21 @@ pub async fn set_user_password(
     }
     let target_id = path.into_inner();
     let new_hash = auth::hash_password(&body.new_password)?;
+    let mut tx = db.0.begin().await?;
     sqlx::query("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?")
         .bind(new_hash)
         .bind(chrono::Utc::now())
         .bind(&target_id)
-        .execute(&db.0)
+        .execute(&mut *tx)
         .await?;
+    sqlx::query(
+        "UPDATE refresh_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
+    )
+    .bind(chrono::Utc::now())
+    .bind(&target_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
     admin_log::record_admin_log(
         &db.0,
         &user.user_id,

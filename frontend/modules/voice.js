@@ -289,7 +289,7 @@ export function updateCallUI() {
                     if (u.avatar_file_id) {
                         const newUrl = buildFileUrl(u.avatar_file_id, 'avatar');
                         if (!img || img.src !== newUrl) {
-                            avatar.innerHTML = `<img src="${newUrl}" alt="${u.username}">`;
+                            avatar.replaceChildren(el('img', { src: newUrl, alt: u.username || 'avatar' }));
                         }
                     } else if (img) {
                         avatar.innerHTML = '';

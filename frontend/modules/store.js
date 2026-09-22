@@ -1,8 +1,11 @@
+let savedAuth = {};
+try { savedAuth = JSON.parse(localStorage.getItem('stuffchat.auth') || '{}'); } catch { }
+
 export const store = {
     baseUrl: localStorage.getItem('stuffchat.base_url') || '',
-    accessToken: localStorage.getItem('stuffchat.access_token') || '',
-    refreshTokenId: localStorage.getItem('stuffchat.refresh_token_id') || '',
-    refreshToken: localStorage.getItem('stuffchat.refresh_token') || '',
+    accessToken: savedAuth.access_token || localStorage.getItem('stuffchat.access_token') || '',
+    refreshTokenId: savedAuth.refresh_token_id || localStorage.getItem('stuffchat.refresh_token_id') || '',
+    refreshToken: savedAuth.refresh_token || localStorage.getItem('stuffchat.refresh_token') || '',
     user: null,
     ws: null,
     channels: [],

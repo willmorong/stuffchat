@@ -104,8 +104,8 @@ pub async fn register(
 
     tx.commit().await?;
 
-    let access_token = auth::create_access_token(&user_id, &cfg)?;
     let (rt_id, rt) = auth::create_refresh_token(&db, &user_id).await?;
+    let access_token = auth::create_access_token_for_session(&user_id, Some(&rt_id), &cfg)?;
     Ok(HttpResponse::Ok().json(AuthResp {
         access_token,
         refresh_token_id: rt_id,
@@ -139,8 +139,8 @@ pub async fn login(
         return Err(ApiError::Unauthorized);
     }
 
-    let access_token = auth::create_access_token(&user_id, &cfg)?;
     let (rt_id, rt) = auth::create_refresh_token(&db, &user_id).await?;
+    let access_token = auth::create_access_token_for_session(&user_id, Some(&rt_id), &cfg)?;
     Ok(HttpResponse::Ok().json(AuthResp {
         access_token,
         refresh_token_id: rt_id,
@@ -160,12 +160,10 @@ pub async fn refresh(
     db: web::Data<Db>,
     body: web::Json<RefreshReq>,
 ) -> Result<HttpResponse, ApiError> {
-    let user_id =
+    let (user_id, new_id, new_rt, family_id) =
         auth::verify_and_rotate_refresh_token(&db, &body.refresh_token_id, &body.refresh_token)
             .await?;
-    // issue new refresh token
-    let (new_id, new_rt) = auth::create_refresh_token(&db, &user_id).await?;
-    let access_token = auth::create_access_token(&user_id, &cfg)?;
+    let access_token = auth::create_access_token_for_session(&user_id, Some(&family_id), &cfg)?;
     Ok(HttpResponse::Ok().json(AuthResp {
         access_token,
         refresh_token_id: new_id,
@@ -184,22 +182,20 @@ pub async fn logout(
     user: auth::AuthUser,
     body: web::Json<LogoutReq>,
 ) -> Result<HttpResponse, ApiError> {
-    // Verify the refresh token belongs to this user
-    let row = sqlx::query("SELECT user_id FROM refresh_tokens WHERE id = ?")
+    let family_id = if let Some(session_id) = user.session_id.as_deref() {
+        session_id.to_owned()
+    } else {
+        sqlx::query_scalar::<_, String>(
+            "SELECT COALESCE(family_id, id) FROM refresh_tokens WHERE id = ? AND user_id = ?",
+        )
         .bind(&body.refresh_token_id)
+        .bind(&user.user_id)
         .fetch_optional(&db.0)
-        .await?;
-
-    let row = row.ok_or(ApiError::NotFound)?;
-    let token_owner: String = row.get("user_id");
-
-    if token_owner != user.user_id {
-        return Err(ApiError::Forbidden);
-    }
-
-    sqlx::query("UPDATE refresh_tokens SET revoked_at = ? WHERE id = ?")
-        .bind(chrono::Utc::now())
-        .bind(&body.refresh_token_id)
+        .await?
+        .ok_or(ApiError::NotFound)?
+    };
+    sqlx::query("UPDATE refresh_tokens SET revoked_at = ? WHERE user_id = ? AND COALESCE(family_id, id) = ? AND revoked_at IS NULL")
+        .bind(chrono::Utc::now()).bind(&user.user_id).bind(family_id)
         .execute(&db.0)
         .await?;
     Ok(HttpResponse::Ok().finish())

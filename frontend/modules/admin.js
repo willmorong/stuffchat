@@ -1,5 +1,5 @@
 import { store } from './store.js';
-import { apiFetch } from './api.js';
+import { apiFetch, apiFormFetch } from './api.js';
 import { $, buildFileUrl } from './utils.js';
 
 let adminUsers = [];
@@ -139,15 +139,23 @@ function renderAdminRoles() {
     body.innerHTML = '';
     adminRoles.forEach(r => {
         const tr = document.createElement('tr');
-        tr.innerHTML = `
-            <td style="padding: 8px; font-family: monospace;">${r.id}</td>
-            <td style="padding: 8px;">${r.name}</td>
-            <td style="padding: 8px; text-align:right;">
-                <button class="iconbtn danger" data-role-id="${r.id}" title="Delete role">
-                    <i class="bi bi-trash"></i>
-                </button>
-            </td>
-        `;
+        const idCell = document.createElement('td');
+        idCell.style.cssText = 'padding: 8px; font-family: monospace;';
+        idCell.textContent = r.id;
+        const nameCell = document.createElement('td');
+        nameCell.style.padding = '8px';
+        nameCell.textContent = r.name;
+        const actionCell = document.createElement('td');
+        actionCell.style.cssText = 'padding: 8px; text-align:right;';
+        const button = document.createElement('button');
+        button.className = 'iconbtn danger';
+        button.dataset.roleId = r.id;
+        button.title = 'Delete role';
+        const icon = document.createElement('i');
+        icon.className = 'bi bi-trash';
+        button.appendChild(icon);
+        actionCell.appendChild(button);
+        tr.append(idCell, nameCell, actionCell);
         body.appendChild(tr);
     });
 
@@ -290,15 +298,13 @@ async function uploadUserAvatar() {
     if (!userId || !file) return;
     const fd = new FormData();
     fd.append('file', file);
-    const res = await fetch(store.baseUrl + `/api/admin/users/${encodeURIComponent(userId)}/avatar`, {
-        method: 'PUT',
-        headers: store.accessToken ? { 'Authorization': 'Bearer ' + store.accessToken } : {},
-        body: fd
-    });
-    if (!res.ok) {
-        let msg = 'Upload failed';
-        try { const d = await res.json(); if (d.error) msg = d.error; } catch { }
-        setStatus(msg, true);
+    try {
+        await apiFormFetch(`/api/admin/users/${encodeURIComponent(userId)}/avatar`, {
+            method: 'PUT',
+            body: fd
+        });
+    } catch (e) {
+        setStatus(e.message, true);
         return;
     }
     await loadAdminData();

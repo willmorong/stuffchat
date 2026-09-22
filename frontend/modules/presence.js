@@ -1,6 +1,6 @@
 import { store } from './store.js';
 import { apiFetch } from './api.js';
-import { $, presenceClass, buildFileUrl } from './utils.js';
+import { $, el, presenceClass, buildFileUrl } from './utils.js';
 import { updatePresenceBadges } from './messages.js';
 
 export async function heartbeat() {
@@ -49,29 +49,25 @@ export async function openMembersModal() {
     }
 
     if (ids.length === 0) {
-        membersList.innerHTML = '<div class="hint">No members in this channel</div>';
+        membersList.replaceChildren(el('div', { class: 'hint' }, 'No members in this channel'));
     } else {
-        membersList.innerHTML = ids.map(id => {
+        const memberItems = ids.map(id => {
             const user = store.users.get(id);
             const username = user?.username || id.substring(0, 8);
             const avatarUrl = user?.avatar_file_id ? buildFileUrl(user.avatar_file_id, 'avatar') : null;
             const status = store.presenceCache.get(id) || 'offline';
-
-            const avatarHtml = avatarUrl
-                ? `<img src="${avatarUrl}" alt="${username}" onerror="this.style.display='none'">`
-                : '';
-
-            return `
-                <div class="member-item">
-                    <div class="avatar">
-                        ${avatarHtml}
-                        <div class="presence-badge ${presenceClass(status)}"></div>
-                    </div>
-                    <span class="member-name">${username}</span>
-                    <span class="member-status">${status}</span>
-                </div>
-            `;
-        }).join('');
+            const avatarChildren = [];
+            if (avatarUrl) {
+                avatarChildren.push(el('img', { src: avatarUrl, alt: username, onerror: e => { e.currentTarget.style.display = 'none'; } }));
+            }
+            avatarChildren.push(el('div', { class: `presence-badge ${presenceClass(status)}` }));
+            return el('div', { class: 'member-item' }, [
+                el('div', { class: 'avatar' }, avatarChildren),
+                el('span', { class: 'member-name' }, username),
+                el('span', { class: 'member-status' }, status)
+            ]);
+        });
+        membersList.replaceChildren(...memberItems);
     }
 
     $('#membersModal').classList.remove('hidden');

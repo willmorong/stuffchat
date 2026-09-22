@@ -1,6 +1,6 @@
 import { store } from './store.js';
-import { apiFetch } from './api.js';
-import { $, buildFileUrl } from './utils.js';
+import { apiFetch, apiFormFetch, clearTokens } from './api.js';
+import { $, buildFileUrl, el } from './utils.js';
 import { renderMessages } from './messages.js';
 import { updateCallUI } from './voice.js';
 
@@ -27,6 +27,7 @@ export async function updateMe(fields) {
 
 export async function changeMyPassword(current_password, new_password) {
     await apiFetch('/api/users/me/password', { method: 'PUT', body: JSON.stringify({ current_password, new_password }) });
+    clearTokens();
 }
 
 export async function fetchUser(userId, force = false) {
@@ -57,19 +58,12 @@ export async function prefetchUsers(userIds) {
 export async function uploadAvatar(file) {
     const fd = new FormData();
     fd.append('file', file);
-    const res = await fetch(store.baseUrl + '/api/users/me/avatar', {
+    const data = await apiFormFetch('/api/users/me/avatar', {
         method: 'PUT',
-        headers: store.accessToken ? { 'Authorization': 'Bearer ' + store.accessToken } : {},
         body: fd
     });
-    if (!res.ok) {
-        let msg = 'Upload failed';
-        try { const d = await res.json(); if (d.error) msg = d.error; } catch { }
-        throw new Error(msg);
-    }
-    const data = await res.json();
     if (data && data.avatar_file_id) {
-        $('#meAvatar').innerHTML = `<img src="${buildFileUrl(data.avatar_file_id, 'avatar')}" alt="avatar">`;
+        $('#meAvatar').replaceChildren(el('img', { src: buildFileUrl(data.avatar_file_id, 'avatar'), alt: 'avatar' }));
     }
 }
 
