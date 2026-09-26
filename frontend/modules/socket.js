@@ -272,7 +272,11 @@ export function handleWsMessage(ev) {
             if (ev.channel_id === store.callChannelId) {
                 sharePlay.sync(ev.state, ev.channel_id);
 
-                $('#btnSharePlay').innerHTML = '<i class="bi bi-collection-play-fill"></i>';
+                const active = ev.state.status === 'playing' || ev.state.queue.length > 0;
+                $('#btnSharePlay').classList.toggle('active-rainbow', active);
+                $('#btnSharePlay').innerHTML = active
+                    ? '<i class="bi bi-collection-play-fill"></i>'
+                    : '<i class="bi bi-collection-play"></i>';
             }
             break;
         }
@@ -328,8 +332,11 @@ export function handleWsMessage(ev) {
             if (ev.channel_id === store.callChannelId) {
                 sharePlay.sync(ev.state, ev.channel_id);
                 if (ev.state.status === 'playing' || ev.state.queue.length > 0) {
-
+                    $('#btnSharePlay').classList.toggle('active-rainbow', true);
                     $('#btnSharePlay').innerHTML = '<i class="bi bi-collection-play-fill"></i>';
+                } else {
+                    $('#btnSharePlay').classList.toggle('active-rainbow', false);
+                    $('#btnSharePlay').innerHTML = '<i class="bi bi-collection-play"></i>';
                 }
             }
             break;

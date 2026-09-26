@@ -680,6 +680,36 @@ body {
     background: var(--glass-strong);
 }
 
+#btnSharePlay.active-rainbow {
+    position: relative;
+    overflow: hidden;
+    isolation: isolate;
+}
+
+#btnSharePlay.active-rainbow::before {
+    content: '';
+    position: absolute;
+    inset: -50%;
+    background: conic-gradient(
+        rgba(255, 80, 80, 0.3),
+        rgba(255, 200, 80, 0.3),
+        rgba(80, 220, 120, 0.3),
+        rgba(80, 180, 255, 0.3),
+        rgba(180, 100, 255, 0.3),
+        rgba(255, 80, 80, 0.3)
+    );
+    animation: shareplay-rainbow-spin 4s linear infinite;
+    pointer-events: none;
+}
+
+#btnSharePlay.active-rainbow > i {
+    position: relative;
+}
+
+@keyframes shareplay-rainbow-spin {
+    to { transform: rotate(360deg); }
+}
+
 .iconbtn:disabled {
     opacity: 0.35;
     cursor: default;
@@ -1904,6 +1934,22 @@ body[data-theme="rain"] .msg.highlight,
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+}
+
+.shareplay-queue-item.downloading {
+    cursor: default;
+}
+
+.shareplay-queue-item .song-title {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.shareplay-queue-item .download-status {
+    margin-top: 2px;
+    font-size: 9px;
+    color: var(--text-dim);
 }
 
 .shareplay-queue-thumb {

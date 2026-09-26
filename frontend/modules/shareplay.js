@@ -316,6 +316,8 @@ export class SharePlay {
         this.fileId = null;
         this.isLoading = false;
         this.serverState = null;
+        $('#btnSharePlay').classList.remove('active-rainbow');
+        $('#btnSharePlay').innerHTML = '<i class="bi bi-collection-play"></i>';
         if (this.ctx && this.ctx.state !== 'closed') {
             this.ctx.suspend().catch(() => { });
         }
@@ -335,6 +337,8 @@ export class SharePlay {
         state.queue.forEach((item, idx) => {
             const el = document.createElement('div');
             el.className = 'shareplay-queue-item';
+            const isDownloading = !item.file_path && item.download_status === 'downloading';
+            if (isDownloading) el.classList.add('downloading');
             if (idx === state.current_index) el.classList.add('playing');
 
             // Thumbnail
@@ -359,7 +363,14 @@ export class SharePlay {
                 if (status === 'grabbing') {
                     title.textContent = `Getting: ${item.url}...`;
                 } else if (status === 'downloading') {
-                    title.textContent = `Downloading: ${item.title}...`;
+                    const songTitle = document.createElement('div');
+                    songTitle.className = 'song-title';
+                    songTitle.textContent = item.title;
+                    const statusLabel = document.createElement('div');
+                    statusLabel.className = 'download-status';
+                    statusLabel.textContent = 'DOWNLOADING';
+                    title.appendChild(songTitle);
+                    title.appendChild(statusLabel);
                 } else if (status === 'error') {
                     title.textContent = `Error: ${item.title}`;
                     el.classList.add('error');
@@ -388,9 +399,11 @@ export class SharePlay {
             el.appendChild(duration);
             el.appendChild(removeBtn);
 
-            el.onclick = () => {
-                this.sendAction('track', idx.toString());
-            };
+            if (!isDownloading) {
+                el.onclick = () => {
+                    this.sendAction('track', idx.toString());
+                };
+            }
 
             this.ui.queue.appendChild(el);
         });
