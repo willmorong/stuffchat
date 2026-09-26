@@ -146,6 +146,44 @@ async fn user_avatar_upload_stores_1024_avif() {
             .and_then(|value| value.to_str().ok()),
         Some(AVATAR_MIME_TYPE)
     );
+    let original = test::call_service(
+        &app,
+        test::TestRequest::get()
+            .uri(&format!("/files/{file_id}/avatar?original=true"))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(original.status(), StatusCode::OK);
+    assert!(
+        original
+            .headers()
+            .get("content-disposition")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("avatar.png")
+    );
+    assert_eq!(test::read_body(original).await.as_ref(), png.as_slice());
+    let variant = test::call_service(
+        &app,
+        test::TestRequest::get()
+            .uri(&format!("/files/{file_id}/avatar?size=128"))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(variant.status(), StatusCode::OK);
+    let variant_path = ctx.root_dir.join("variant.avif");
+    std::fs::write(&variant_path, test::read_body(variant).await).unwrap();
+    assert_eq!(ffprobe_dimensions(&variant_path), Some((128, 128)));
+    let me: Value = test::call_and_read_body_json(
+        &app,
+        test::TestRequest::get()
+            .uri("/api/users/me")
+            .insert_header(("Authorization", format!("Bearer {token}")))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(me["avatar_has_original"], true);
 }
 
 #[actix_web::test]

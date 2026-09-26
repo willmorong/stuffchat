@@ -10,7 +10,7 @@ window.addEventListener('DOMContentLoaded', () => {
     }
 });
 import { connectWs } from './socket.js';
-import { $, el, absFileUrl, buildFileUrl, setIf, truncateId, presenceClass, localizeDate, replaceEmojisAndLinkify, isEmojiOnly, formatFileSize } from './utils.js';
+import { $, el, absFileUrl, buildFileUrl, buildAvatarUrl, setIf, truncateId, presenceClass, localizeDate, replaceEmojisAndLinkify, isEmojiOnly, formatFileSize } from './utils.js';
 import { prefetchUsers } from './users.js';
 import { buildEmojiUrl } from './emojis.js';
 
@@ -157,13 +157,11 @@ function renderAttachment(message) {
     const videoExts = ['mp4', 'webm', 'ogv', 'mov', 'm4v', 'avi', 'wmv', 'mkv'];
     const audioExts = ['mp3', 'wav', 'ogg', 'm4a', 'aac', 'flac', 'opus'];
 
-    const isImage = imageExts.includes(ext);
+    const isImage = message.file_mime?.startsWith('image/') || imageExts.includes(ext);
     const isVideo = videoExts.includes(ext);
     const isAudio = audioExts.includes(ext);
     const isMedia = isImage || isVideo || isAudio;
-    const previewPath = message.id && ['png', 'jpg', 'jpeg'].includes(ext)
-        ? `/api/messages/${encodeURIComponent(message.id)}/preview`
-        : null;
+    const previewPath = message.preview_url || null;
 
     // If we have filename and it's not media, render card immediately.
     if (message.filename && !isMedia) {
@@ -221,7 +219,7 @@ function renderAttachment(message) {
             } else {
                 img.src = url;
             }
-            setTimeout(fail, 10000);
+            setTimeout(fail, 65000);
         });
 
     const createMedia = (tag) => new Promise((resolve, reject) => {
@@ -401,7 +399,7 @@ export function renderMessageItem(m) {
     const avatar = el('div', { class: 'avatar' });
     const user = own ? store.user : store.users.get(m.user_id);
     if (user && user.avatar_file_id) {
-        const src = buildFileUrl(user.avatar_file_id, 'avatar');
+        const src = buildAvatarUrl(user.avatar_file_id);
         avatar.appendChild(el('img', {
             src,
             alt: user.username || 'avatar',

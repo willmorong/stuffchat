@@ -83,7 +83,7 @@ All endpoints below require `Authorization: Bearer <access_token>` header.
 - `GET /api/messages/search`: Search messages across readable channels. Query: `?q=<query>&tz=<offset>&limit=25&cursor=<token>` (cursor optional, `tz` required for date-only modifiers).
 - `GET /api/messages/{id}`: Get message by ID.
 - `GET /api/messages/{id}/context`: Load a window of messages around a specific message. Query: `?before=30&after=20`.
-- `GET /api/messages/{id}/preview`: Get an AVIF thumbnail for a PNG/JPEG image attachment. Returns `image/avif` resized to fit within 800x800 while preserving aspect ratio.
+- `GET /api/messages/{id}/preview`: Get an optimized image attachment preview, preserving aspect ratio and animation. May return AVIF, PNG, or the original image when conversion fails or does not reduce size. Generated previews fit within 800x800.
 - `PATCH /api/messages/{id}`: Edit message. Body: `{ "content": "..." }`
 - `DELETE /api/messages/{id}`: Delete message.
 - `POST /api/messages/{id}/flag`: Flag a message for admin review. Creates an admin log entry containing the message text snapshot at flag time, the message sender, and the flagging user.
@@ -119,7 +119,7 @@ Authentication uses:
 
 The server stores the bridge secret in `./bridge_secret`, generating it on startup when needed.
 
-Stuffchat does not expose bridge HTTP endpoints anymore. Instead it POSTs each bridge event to the configured `bridge_url` as JSON:
+Stuffchat does not expose bridge HTTP endpoints. Instead it POSTs each bridge event to the configured `bridge_url` as JSON:
 
 ```json
 {
@@ -322,7 +322,15 @@ Returned by `POST /api/auth/register`, `/login`, `/refresh`:
 }
 ```
 
-**`GET /api/messages/{id}/preview`** - Returns `200 OK` with `Content-Type: image/avif` for readable messages with PNG/JPEG image attachments. Returns `404` when the message has no supported image attachment.
+**`GET /api/messages/{id}/preview`** - Returns an image for readable messages with PNG/JPEG/GIF/WebP/AVIF/BMP/TIFF/ICO attachments (plus HEIF/JPEG XL still images when the installed FFmpeg supports them). Generated derivatives fit within 800x800 and preserve animation. The response may be AVIF, PNG, or the original when smaller or conversion fails; use its `Content-Type`. Returns `404` for unsupported/no attachments and `403` for denied channel access, including conditional requests. Uses `Cache-Control: private, no-cache`, ETag and Last-Modified.
+
+Message payloads (including live events) include nullable `file_mime` and `preview_url`. Clients should use `preview_url` for inline display and `file_url` for opening/downloading the untouched attachment, regardless of filename extension.
+
+Attachment previews are cached directly in `uploads/thumbnails/` as `{file_id}-preview.avif` or `{file_id}-preview.png`. A `{file_id}-preview.original` marker records when the original should be served. Legacy caches are ignored and regenerated on demand.
+
+**Avatar files:** `/files/{avatar_file_id}/avatar?size=64|128|256` serves a cached cropped AVIF variant (falling back to the main avatar if processing fails). `?original=true` downloads the source with its original filename/MIME, or the existing avatar for legacy uploads without a source. `/api/users/me` includes `avatar_has_original`. New avatar originals and display files are committed together.
+
+**Emoji images:** `/emojis/{name}/image` may return `image/avif` or `image/png`, with ETag/Last-Modified and `Cache-Control: public, no-cache`. Animated uploads retain animation; original emoji uploads are not stored. Existing PNG emojis remain supported.
 
 **`PATCH /api/messages/{id}`**, **`DELETE /api/messages/{id}`**, **`POST /api/messages/{id}/flag`** — Return `200 OK` with an empty body.
 ### Reactions

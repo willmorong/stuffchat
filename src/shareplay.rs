@@ -503,7 +503,6 @@ pub fn start_single_download(
             log::info!("Processing thumbnail for id={}", id);
             let temp_dir = std::path::PathBuf::from("temp");
             let raw_thumb = temp_dir.join(format!("{}_raw_thumb", id));
-            let final_thumb = temp_dir.join(format!("{}_thumb.jpg", id));
 
             // Use yt-dlp to download it
             let thumb_dl = Command::new("yt-dlp")
@@ -523,20 +522,28 @@ pub fn start_single_download(
                     // since it excludes files with "_thumb" in the name)
                     let actual_raw = find_thumbnail_file(&temp_dir, &format!("{}_raw_thumb", id));
                     if let Some(raw_path) = actual_raw {
-                        // Use image crate to resize/crop
-                        if let Ok(img) = image::open(&raw_path) {
-                            // Center crop and resize to 256x256
-                            let processed =
-                                img.resize_to_fill(256, 256, image::imageops::FilterType::Lanczos3);
-                            if processed.save(&final_thumb).is_ok() {
-                                let _ = std::fs::remove_file(raw_path);
-                                Some(final_thumb.to_string_lossy().to_string())
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
+                        use crate::image_processing::{
+                            ImageOptions, atomic_write, process_image, run_background_image_job,
+                        };
+                        let result = run_background_image_job(|| {
+                            let bytes = std::fs::read(&raw_path)
+                                .map_err(|_| crate::errors::ApiError::Internal)?;
+                            let image = process_image(
+                                &bytes,
+                                "cover.jpg",
+                                ImageOptions {
+                                    size: 256,
+                                    crop: true,
+                                    quality: 65,
+                                    choose_smaller: true,
+                                },
+                            )?;
+                            let path = temp_dir.join(format!("{id}_thumb.{}", image.extension));
+                            atomic_write(&path, &image.bytes)?;
+                            Ok(path.to_string_lossy().into_owned())
+                        });
+                        let _ = std::fs::remove_file(raw_path);
+                        result.ok()
                     } else {
                         None
                     }

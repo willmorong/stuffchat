@@ -1,5 +1,5 @@
 import { store } from './store.js';
-import { $, el, setIf, buildFileUrl } from './utils.js';
+import { $, el, setIf, buildFileUrl, buildAvatarUrl } from './utils.js';
 import { updateMe, changeMyPassword, uploadAvatar } from './users.js';
 import { logout, setBaseUrl } from './auth.js';
 import { stopCloudsAnimation, startCloudsAnimation } from './clouds.js';
@@ -108,21 +108,33 @@ async function updateMediaCapabilities() {
     setIf('#debugHwAudio', 'textContent', aCodecs.join(', '));
 }
 
+function renderSettingsAvatar() {
+    const preview = $('#settingsAvatarPreview');
+    const original = $('#settingsAvatarOriginal');
+    const user = store.user;
+    if (preview) {
+        preview.replaceChildren();
+        if (user?.avatar_file_id) {
+            preview.appendChild(el('img', { src: buildAvatarUrl(user.avatar_file_id, 256), alt: 'avatar' }));
+        }
+    }
+    if (original) {
+        original.hidden = !user?.avatar_has_original;
+        if (user?.avatar_has_original) {
+            original.href = `${buildFileUrl(user.avatar_file_id, 'avatar')}?original=true`;
+        } else {
+            original.removeAttribute('href');
+        }
+    }
+}
+
 export function openSettings() {
     // Fill current values
     setIf('#profileUsername', 'value', store.user?.username || '');
     setIf('#profileEmail', 'value', store.user?.email || '');
     setIf('#settingsBaseUrl', 'value', store.baseUrl || '');
 
-    // Avatar preview in modal
-    const prev = $('#settingsAvatarPreview');
-    if (prev) {
-        if (store.user?.avatar_file_id) {
-            prev.innerHTML = `<img src="${buildFileUrl(store.user.avatar_file_id, 'avatar')}" alt="avatar">`;
-        } else {
-            prev.innerHTML = '';
-        }
-    }
+    renderSettingsAvatar();
 
     // Theme selection
     const radios = document.querySelectorAll('input[name="themeSel"]');
@@ -176,13 +188,7 @@ export function bindSettingsEvents() {
             if (!f) return;
             try {
                 await uploadAvatar(f);
-                // Reflect in modal preview too
-                const prev = $('#settingsAvatarPreview');
-                if (store.user?.avatar_file_id && prev) {
-                    prev.innerHTML = `<img src="${buildFileUrl(store.user.avatar_file_id, 'avatar')}" alt="avatar">`;
-                } else if (prev) {
-                    prev.innerHTML = '';
-                }
+                renderSettingsAvatar();
             } catch (err) { alert(err.message); }
             e.target.value = '';
         });

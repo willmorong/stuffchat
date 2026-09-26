@@ -1,6 +1,6 @@
 import { store } from './store.js';
 import { apiFetch, apiFormFetch, clearTokens } from './api.js';
-import { $, buildFileUrl, el } from './utils.js';
+import { $, buildAvatarUrl } from './utils.js';
 import { renderMessages } from './messages.js';
 import { updateCallUI } from './voice.js';
 
@@ -13,7 +13,7 @@ export async function loadMe() {
     $('#meName').textContent = me.username || 'me';
     $('#meEmail').textContent = me.email || '';
     if (me.avatar_file_id) {
-        $('#meAvatar').innerHTML = `<img src="${buildFileUrl(me.avatar_file_id, 'avatar')}" alt="avatar">`;
+        $('#meAvatar').innerHTML = `<img src="${buildAvatarUrl(me.avatar_file_id)}" alt="avatar">`;
     } else {
         $('#meAvatar').innerHTML = '';
     }
@@ -63,7 +63,7 @@ export async function uploadAvatar(file) {
         body: fd
     });
     if (data && data.avatar_file_id) {
-        $('#meAvatar').replaceChildren(el('img', { src: buildFileUrl(data.avatar_file_id, 'avatar'), alt: 'avatar' }));
+        await loadMe();
     }
 }
 

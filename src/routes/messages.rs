@@ -310,6 +310,8 @@ fn serialize_message_rows(
             let file_id: Option<String> = r.get("file_id");
             let original_name: Option<String> = r.get("original_name");
             let size_bytes: Option<i64> = r.get("size_bytes");
+            let file_mime: Option<String> = r.get("mime_type");
+            let preview_url = crate::thumbnail::preview_url(&id, file_mime.as_deref());
             let file_url = match (file_id.as_deref(), original_name.as_deref()) {
                 (Some(fid), Some(name)) => Some(format!("/files/{}/{}", fid, name)),
                 _ => None,
@@ -338,6 +340,8 @@ fn serialize_message_rows(
                 "file_url": file_url,
                 "filename": original_name,
                 "file_size": size_bytes,
+                "file_mime": file_mime,
+                "preview_url": preview_url,
                 "created_at": r.get::<DateTime<Utc>,_>("created_at"),
                 "edited_at": r.get::<Option<DateTime<Utc>>,_>("edited_at"),
                 "replying_to": r.get::<Option<String>,_>("replying_to"),
@@ -391,7 +395,7 @@ pub async fn list_messages(
             .map(|r| (r.get("created_at"), r.get("id")))
             .unwrap_or_else(|| (Utc::now(), before_id.clone()));
         sqlx::query(
-            "SELECT m.id, m.channel_id, m.user_id, m.content, m.file_id, m.created_at, m.edited_at, m.replying_to, f.original_name, f.size_bytes
+            "SELECT m.id, m.channel_id, m.user_id, m.content, m.file_id, m.created_at, m.edited_at, m.replying_to, f.original_name, f.size_bytes, f.mime_type
              FROM messages m
              LEFT JOIN files f ON f.id = m.file_id
              WHERE m.channel_id = ? AND m.deleted_at IS NULL
@@ -407,7 +411,7 @@ pub async fn list_messages(
             .await?
     } else {
         sqlx::query(
-            "SELECT m.id, m.channel_id, m.user_id, m.content, m.file_id, m.created_at, m.edited_at, m.replying_to, f.original_name, f.size_bytes
+            "SELECT m.id, m.channel_id, m.user_id, m.content, m.file_id, m.created_at, m.edited_at, m.replying_to, f.original_name, f.size_bytes, f.mime_type
              FROM messages m
              LEFT JOIN files f ON f.id = m.file_id
              WHERE m.channel_id = ? AND m.deleted_at IS NULL
@@ -554,7 +558,7 @@ pub async fn get_message_context(
     let after_limit = q.after.unwrap_or(20).clamp(1, 100);
 
     let anchor = sqlx::query(
-        "SELECT m.id, m.channel_id, m.user_id, m.content, m.file_id, m.created_at, m.edited_at, m.replying_to, f.original_name, f.size_bytes
+        "SELECT m.id, m.channel_id, m.user_id, m.content, m.file_id, m.created_at, m.edited_at, m.replying_to, f.original_name, f.size_bytes, f.mime_type
          FROM messages m
          LEFT JOIN files f ON f.id = m.file_id
          WHERE m.id = ? AND m.deleted_at IS NULL",
@@ -579,7 +583,7 @@ pub async fn get_message_context(
     }
 
     let mut before_rows = sqlx::query(
-        "SELECT m.id, m.channel_id, m.user_id, m.content, m.file_id, m.created_at, m.edited_at, m.replying_to, f.original_name, f.size_bytes
+        "SELECT m.id, m.channel_id, m.user_id, m.content, m.file_id, m.created_at, m.edited_at, m.replying_to, f.original_name, f.size_bytes, f.mime_type
          FROM messages m
          LEFT JOIN files f ON f.id = m.file_id
          WHERE m.channel_id = ? AND m.deleted_at IS NULL
@@ -597,7 +601,7 @@ pub async fn get_message_context(
     before_rows.reverse();
 
     let after_rows = sqlx::query(
-        "SELECT m.id, m.channel_id, m.user_id, m.content, m.file_id, m.created_at, m.edited_at, m.replying_to, f.original_name, f.size_bytes
+        "SELECT m.id, m.channel_id, m.user_id, m.content, m.file_id, m.created_at, m.edited_at, m.replying_to, f.original_name, f.size_bytes, f.mime_type
          FROM messages m
          LEFT JOIN files f ON f.id = m.file_id
          WHERE m.channel_id = ? AND m.deleted_at IS NULL
@@ -635,7 +639,7 @@ pub async fn get_message(
 ) -> Result<HttpResponse, ApiError> {
     let id = path.into_inner();
     let row = sqlx::query(
-        "SELECT m.id, m.channel_id, m.user_id, m.content, m.file_id, m.created_at, m.edited_at, m.replying_to, f.original_name, f.size_bytes
+        "SELECT m.id, m.channel_id, m.user_id, m.content, m.file_id, m.created_at, m.edited_at, m.replying_to, f.original_name, f.size_bytes, f.mime_type
          FROM messages m
          LEFT JOIN files f ON f.id = m.file_id
          WHERE m.id = ? AND m.deleted_at IS NULL",
@@ -673,6 +677,7 @@ pub async fn get_message_preview(
     cfg: web::Data<Config>,
     db: web::Data<Db>,
     user: AuthUser,
+    req: actix_web::HttpRequest,
     path: web::Path<String>,
 ) -> Result<HttpResponse, ApiError> {
     let id = path.into_inner();
@@ -705,28 +710,36 @@ pub async fn get_message_preview(
         return Err(ApiError::NotFound);
     }
 
-    let thumbnail_path = crate::thumbnail::thumbnail_path(&cfg, &file_id);
-    if !thumbnail_path.exists() {
-        let stored_name: String = row.get("stored_name");
-        let source_path = std::path::Path::new(&cfg.uploads_dir).join(stored_name);
-        let bytes = std::fs::read(source_path).map_err(|err| {
-            log::error!("failed to read thumbnail source for message {id}: {err:?}");
-            ApiError::NotFound
-        })?;
-        crate::thumbnail::create_thumbnail_file(&cfg, &file_id, mime_type.as_deref(), &bytes)?;
+    let stored_name: String = row.get("stored_name");
+    let source_path = std::path::Path::new(&cfg.uploads_dir).join(stored_name);
+    let (path, mime) =
+        crate::thumbnail::ensure_thumbnail(cfg.get_ref().clone(), file_id, mime_type, source_path)
+            .await?;
+    let named = actix_files::NamedFile::open_async(path)
+        .await
+        .map_err(|_| ApiError::NotFound)?
+        .set_content_disposition(actix_web::http::header::ContentDisposition {
+            disposition: actix_web::http::header::DispositionType::Inline,
+            parameters: vec![],
+        });
+    let mut response = named.into_response(&req);
+    if let Some(mime) = mime {
+        response.headers_mut().insert(
+            actix_web::http::header::CONTENT_TYPE,
+            actix_web::http::header::HeaderValue::from_str(&mime)
+                .map_err(|_| ApiError::Internal)?,
+        );
     }
-
-    let bytes = std::fs::read(thumbnail_path).map_err(|err| {
-        log::error!("failed to read thumbnail for message {id}: {err:?}");
-        ApiError::Internal
-    })?;
-    Ok(HttpResponse::Ok()
-        .content_type(crate::thumbnail::THUMBNAIL_MIME_TYPE)
-        .insert_header((
-            actix_web::http::header::CACHE_CONTROL,
-            "public, max-age=31536000, immutable",
-        ))
-        .body(bytes))
+    response.headers_mut().insert(
+        actix_web::http::header::VARY,
+        actix_web::http::header::HeaderValue::from_static("Authorization"),
+    );
+    // Revalidate authorization on every reuse, including conditional requests.
+    response.headers_mut().insert(
+        actix_web::http::header::CACHE_CONTROL,
+        actix_web::http::header::HeaderValue::from_static("private, no-cache"),
+    );
+    Ok(response)
 }
 
 #[derive(Deserialize)]
@@ -784,11 +797,12 @@ pub async fn post_message(
     }
 
     // Resolve original filename for broadcast (if a file is attached)
-    let (file_url, filename, file_size) = if let Some(fid) = &body.file_id {
-        let row = sqlx::query("SELECT original_name, size_bytes FROM files WHERE id = ?")
-            .bind(fid)
-            .fetch_optional(&db.0)
-            .await?;
+    let (file_url, filename, file_size, file_mime) = if let Some(fid) = &body.file_id {
+        let row =
+            sqlx::query("SELECT original_name, size_bytes, mime_type FROM files WHERE id = ?")
+                .bind(fid)
+                .fetch_optional(&db.0)
+                .await?;
         if let Some(r) = row {
             let original: String = r.get("original_name");
             let size: i64 = r.get("size_bytes");
@@ -796,12 +810,13 @@ pub async fn post_message(
                 Some(format!("/files/{}/{}", fid, original)),
                 Some(original),
                 Some(size),
+                r.get::<Option<String>, _>("mime_type"),
             )
         } else {
-            (None, None, None)
+            (None, None, None, None)
         }
     } else {
-        (None, None, None)
+        (None, None, None, None)
     };
 
     let id = uuid::Uuid::new_v4().to_string();
@@ -820,6 +835,8 @@ pub async fn post_message(
         "file_url": file_url,
         "filename": filename,
         "file_size": file_size,
+        "file_mime": file_mime,
+        "preview_url": crate::thumbnail::preview_url(&id, file_mime.as_deref()),
         "created_at": now,
         "replying_to": body.replying_to,
     })

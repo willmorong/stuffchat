@@ -1,6 +1,6 @@
 import { store } from './store.js';
 import { apiFetch } from './api.js';
-import { $, el, presenceClass, buildFileUrl } from './utils.js';
+import { $, el, presenceClass, buildAvatarUrl } from './utils.js';
 import { updatePresenceBadges } from './messages.js';
 
 export async function heartbeat() {
@@ -54,7 +54,7 @@ export async function openMembersModal() {
         const memberItems = ids.map(id => {
             const user = store.users.get(id);
             const username = user?.username || id.substring(0, 8);
-            const avatarUrl = user?.avatar_file_id ? buildFileUrl(user.avatar_file_id, 'avatar') : null;
+            const avatarUrl = user?.avatar_file_id ? buildAvatarUrl(user.avatar_file_id) : null;
             const status = store.presenceCache.get(id) || 'offline';
             const avatarChildren = [];
             if (avatarUrl) {

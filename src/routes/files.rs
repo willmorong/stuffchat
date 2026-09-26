@@ -1,3 +1,4 @@
+use crate::image_processing::{atomic_write, run_image_job};
 use crate::permissions;
 use crate::{
     auth::AuthUser, config::Config, db::Db, errors::ApiError, models::role::PERM_UPLOAD_FILES,
@@ -8,7 +9,6 @@ use actix_web::{HttpRequest, HttpResponse, web};
 use futures_util::TryStreamExt as _;
 use sanitize_filename::sanitize;
 use sqlx::Row;
-use std::io::Write;
 use std::path::Path;
 
 #[derive(serde::Serialize)]
@@ -110,11 +110,26 @@ pub async fn save_file_bytes(
     let id = uuid::Uuid::new_v4().to_string();
     let stored_name = format!("{}.{}", id, extension.trim_start_matches('.'));
     let path = std::path::Path::new(&cfg.uploads_dir).join(&stored_name);
-    let mut f = std::fs::File::create(&path).map_err(|_| ApiError::Internal)?;
-    f.write_all(data).map_err(|_| ApiError::Internal)?;
-    crate::thumbnail::create_thumbnail_file(cfg, &id, mime_type, data)?;
+    let cfg_job = cfg.clone();
+    let id_job = id.clone();
+    let mime_job = mime_type.map(str::to_owned);
+    let data_job = data.to_vec();
+    let path_job = path.clone();
+    run_image_job(move || {
+        atomic_write(&path_job, &data_job)?;
+        if let Err(err) = crate::thumbnail::create_thumbnail_file(
+            &cfg_job,
+            &id_job,
+            mime_job.as_deref(),
+            &data_job,
+        ) {
+            log::warn!("could not cache attachment preview: {err}");
+        }
+        Ok(())
+    })
+    .await?;
 
-    sqlx::query("INSERT INTO files(id, user_id, original_name, stored_name, mime_type, size_bytes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+    let result = sqlx::query("INSERT INTO files(id, user_id, original_name, stored_name, mime_type, size_bytes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
         .bind(&id)
         .bind(user_id)
         .bind(original_name)
@@ -123,22 +138,45 @@ pub async fn save_file_bytes(
         .bind(data.len() as i64)
         .bind(chrono::Utc::now())
         .execute(&db.0)
-        .await?;
+        .await;
+    if let Err(err) = result {
+        let _ = tokio::fs::remove_file(&path).await;
+        for extension in crate::thumbnail::THUMBNAIL_CACHE_EXTENSIONS {
+            let _ = tokio::fs::remove_file(crate::thumbnail::thumbnail_path(cfg, &id, extension)).await;
+        }
+        return Err(err.into());
+    }
 
     Ok(SavedFile { file_id: id })
 }
 
-// Updated to accept a filename segment for the URL, but only use the ID for lookup.
-// Route pattern should be something like: .route("/files/{id}/{filename:.*}", web::get().to(get_file))
+#[derive(serde::Deserialize)]
+pub struct FileQuery {
+    #[serde(default)]
+    pub original: bool,
+    pub size: Option<u32>,
+}
 pub async fn get_file(
     cfg: web::Data<Config>,
     db: web::Data<Db>,
     req: HttpRequest,
+    query: web::Query<FileQuery>,
     path: web::Path<(String, String)>, // (id, filename) - filename is ignored for lookup
 ) -> Result<HttpResponse, ApiError> {
-    let (id, _filename) = path.into_inner();
+    let (mut id, _filename) = path.into_inner();
+    if query.original {
+        let source: Option<String> =
+            sqlx::query_scalar("SELECT original_file_id FROM files WHERE id = ?")
+                .bind(&id)
+                .fetch_optional(&db.0)
+                .await?
+                .flatten();
+        if let Some(source) = source {
+            id = source;
+        }
+    }
 
-    let row = sqlx::query("SELECT stored_name, original_name, mime_type FROM files WHERE id = ?")
+    let row = sqlx::query("SELECT f.stored_name, f.original_name, f.mime_type, o.stored_name AS source_stored_name FROM files f LEFT JOIN files o ON o.id = f.original_file_id WHERE f.id = ?")
         .bind(&id)
         .fetch_optional(&db.0)
         .await?;
@@ -147,22 +185,88 @@ pub async fn get_file(
     let original: String = row.get("original_name"); // already sanitized at upload
     let mime: Option<String> = row.get("mime_type");
 
-    let p = std::path::Path::new(&cfg.uploads_dir).join(&stored);
-    if !p.exists() {
-        return Err(ApiError::NotFound);
+    let mut p = std::path::Path::new(&cfg.uploads_dir).join(&stored);
+    let mut mime = mime;
+    let mut immutable = true;
+    if !query.original
+        && let Some(size) = query.size
+    {
+        if ![64, 128, 256].contains(&size) {
+            return Err(ApiError::BadRequest("unsupported avatar size".into()));
+        }
+        // Only avatars have variants; arbitrary attachments stay untouched.
+        let is_avatar: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM profile_pictures WHERE file_id = ?) OR EXISTS(SELECT 1 FROM files WHERE id = ? AND original_file_id IS NOT NULL)")
+            .bind(&id).bind(&id).fetch_one(&db.0).await?;
+        if is_avatar {
+            let _lock =
+                crate::image_processing::derivative_lock(&format!("avatar-{id}-{size}")).await;
+            let source = row
+                .get::<Option<String>, _>("source_stored_name")
+                .map(|stored| Path::new(&cfg.uploads_dir).join(stored))
+                .unwrap_or_else(|| p.clone());
+            let variant = Path::new(&cfg.uploads_dir)
+                .join("avatars")
+                .join(format!("{id}-{size}.avif"));
+            let result = run_image_job(move || {
+                if !variant.exists() {
+                    let bytes = std::fs::read(source).map_err(|_| ApiError::NotFound)?;
+                    let image = crate::image_processing::process_image(
+                        &bytes,
+                        "avatar.avif",
+                        crate::image_processing::ImageOptions {
+                            size,
+                            crop: true,
+                            quality: 75,
+                            choose_smaller: false,
+                        },
+                    )?;
+                    atomic_write(&variant, &image.bytes)?;
+                }
+                Ok(variant)
+            })
+            .await;
+            match result {
+                Ok(variant) => {
+                    p = variant;
+                    mime = Some("image/avif".into());
+                }
+                Err(err) => {
+                    immutable = false;
+                    log::warn!("avatar variant unavailable: {err}");
+                }
+            }
+        }
     }
 
     let named = actix_files::NamedFile::open_async(p)
         .await
-        .map_err(|_| ApiError::Internal)?
+        .map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                ApiError::NotFound
+            } else {
+                ApiError::Internal
+            }
+        })?
         .use_last_modified(true)
         .prefer_utf8(true)
         .set_content_disposition(ContentDisposition {
-            disposition: DispositionType::Inline,
+            disposition: if query.original {
+                DispositionType::Attachment
+            } else {
+                DispositionType::Inline
+            },
             parameters: vec![DispositionParam::Filename(original.clone())],
         });
 
     let mut resp = named.into_response(&req);
+    resp.headers_mut().insert(
+        actix_web::http::header::CACHE_CONTROL,
+        actix_web::http::header::HeaderValue::from_static(if immutable {
+            "public, max-age=31536000, immutable"
+        } else {
+            "public, no-cache"
+        }),
+    );
     if let Some(m) = mime
         && let Ok(val) = actix_web::http::header::HeaderValue::from_str(&m)
     {

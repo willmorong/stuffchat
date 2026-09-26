@@ -1,6 +1,6 @@
 import { store } from './store.js';
 import { apiFetch, apiFormFetch } from './api.js';
-import { $, buildFileUrl } from './utils.js';
+import { $, buildAvatarUrl } from './utils.js';
 
 let adminUsers = [];
 let adminRoles = [];
@@ -102,7 +102,7 @@ function renderSelectedUser() {
     const avatar = $('#adminUserAvatarPreview');
     if (avatar) {
         if (user?.avatar_file_id) {
-            avatar.innerHTML = `<img src="${buildFileUrl(user.avatar_file_id, 'avatar')}" alt="avatar">`;
+            avatar.innerHTML = `<img src="${buildAvatarUrl(user.avatar_file_id)}" alt="avatar">`;
         } else {
             avatar.innerHTML = '';
         }

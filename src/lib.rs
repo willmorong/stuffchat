@@ -6,6 +6,7 @@ pub mod bridge;
 pub mod config;
 pub mod db;
 pub mod errors;
+pub mod image_processing;
 pub mod models;
 pub mod permissions;
 pub mod push;

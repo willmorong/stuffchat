@@ -1,3 +1,4 @@
+use crate::image_processing::{ImageOptions, atomic_write, process_image, run_image_job};
 use crate::{
     auth::AuthUser, config::Config, db::Db, errors::ApiError, models::role::PERM_MANAGE_EMOJIS,
     permissions,
@@ -5,9 +6,8 @@ use crate::{
 use actix_multipart::Multipart;
 use actix_web::{HttpResponse, web};
 use futures_util::TryStreamExt as _;
-use image::ImageFormat;
 use sqlx::Row;
-use std::io::Cursor;
+
 use std::path::Path;
 
 #[derive(serde::Serialize, sqlx::FromRow)]
@@ -48,6 +48,9 @@ pub async fn upload_emoji(
             let mut buf = Vec::new();
             while let Some(chunk) = field.try_next().await.map_err(|_| ApiError::Internal)? {
                 buf.extend_from_slice(&chunk);
+                if buf.len() > 128 {
+                    return Err(ApiError::BadRequest("emoji name too long".into()));
+                }
             }
             name = Some(
                 String::from_utf8(buf).map_err(|_| ApiError::BadRequest("invalid name".into()))?,
@@ -78,49 +81,45 @@ pub async fn upload_emoji(
         return Err(ApiError::BadRequest("invalid emoji name format".into()));
     }
 
-    // Process image to 64x64 PNG
-    let img = image::load_from_memory(&file_data)
-        .map_err(|_| ApiError::BadRequest("invalid image file".into()))?;
-    let resized = img.thumbnail(64, 64);
-
-    let mut png_data = Cursor::new(Vec::new());
-    resized
-        .write_to(&mut png_data, ImageFormat::Png)
-        .map_err(|_| ApiError::Internal)?;
-    let png_bytes = png_data.into_inner();
-
     let id = uuid::Uuid::new_v4().to_string();
-    let filename = format!("{}.png", id);
     let emoji_dir = Path::new(&cfg.uploads_dir).join("emojis");
+    let id_job = id.clone();
+    let (path, extension) = run_image_job(move || {
+        let image = process_image(
+            &file_data,
+            "emoji",
+            ImageOptions {
+                size: 64,
+                crop: false,
+                quality: 75,
+                choose_smaller: true,
+            },
+        )?;
+        let path = emoji_dir.join(format!("{id_job}.{}", image.extension));
+        atomic_write(&path, &image.bytes)?;
+        Ok((path, image.extension))
+    })
+    .await?;
 
-    // Ensure emoji dir exists
-    if !emoji_dir.exists() {
-        std::fs::create_dir_all(&emoji_dir).map_err(|_| ApiError::Internal)?;
-    }
-
-    let file_path = emoji_dir.join(&filename);
-    std::fs::write(&file_path, &png_bytes).map_err(|_| ApiError::Internal)?;
-
-    // Insert into DB. We use the 'id' for the filename but 'name' for the unique identifier.
-    // Store filename in id column for simplicity in serving, or add a column.
-    // Let's use name as the primary lookup but keep the UUID for the file.
-    // Actually, let's just store the filename in a new column or reuse ID.
-    // I'll reuse ID for the UUID-based filename.
-    sqlx::query("INSERT INTO custom_emojis (id, name, created_by, created_at) VALUES (?, ?, ?, ?)")
+    let result = sqlx::query("INSERT INTO custom_emojis (id, name, created_by, created_at, image_extension) VALUES (?, ?, ?, ?, ?)")
         .bind(&id)
         .bind(&name)
         .bind(&user.user_id)
         .bind(chrono::Utc::now())
+        .bind(extension)
         .execute(&db.0)
         .await
         .map_err(|e| {
-            if let Some(err) = e.as_database_error() {
-                if err.is_unique_violation() {
-                    return ApiError::BadRequest("emoji name already exists".into());
-                }
+            if let Some(err) = e.as_database_error()
+                && err.is_unique_violation() {
+                return ApiError::BadRequest("emoji name already exists".into());
             }
             ApiError::Internal
-        })?;
+        });
+    if let Err(err) = result {
+        let _ = tokio::fs::remove_file(path).await;
+        return Err(err);
+    }
 
     Ok(HttpResponse::Ok().json(serde_json::json!({ "status": "ok", "name": name })))
 }
@@ -152,25 +151,32 @@ pub async fn delete_emoji(
 pub async fn get_emoji_image(
     cfg: web::Data<Config>,
     db: web::Data<Db>,
+    req: actix_web::HttpRequest,
     path: web::Path<String>,
 ) -> Result<HttpResponse, ApiError> {
     let name = path.into_inner();
 
-    let row = sqlx::query("SELECT id FROM custom_emojis WHERE name = ? AND deleted_at IS NULL")
-        .bind(&name)
-        .fetch_optional(&db.0)
-        .await?;
+    let row = sqlx::query(
+        "SELECT id, image_extension FROM custom_emojis WHERE name = ? AND deleted_at IS NULL",
+    )
+    .bind(&name)
+    .fetch_optional(&db.0)
+    .await?;
 
     let row = row.ok_or(ApiError::NotFound)?;
     let id: String = row.get("id");
-    let filename = format!("{}.png", id);
+    let extension: Option<String> = row.get("image_extension");
+    let filename = format!("{id}.{}", extension.as_deref().unwrap_or("png"));
     let p = Path::new(&cfg.uploads_dir).join("emojis").join(&filename);
 
-    if !p.exists() {
-        return Err(ApiError::NotFound);
-    }
-
-    Ok(HttpResponse::Ok()
-        .content_type("image/png")
-        .body(std::fs::read(p).map_err(|_| ApiError::Internal)?))
+    let named = actix_files::NamedFile::open_async(p)
+        .await
+        .map_err(|_| ApiError::NotFound)?;
+    let mut response = named.into_response(&req);
+    // The name is mutable; ETag/Last-Modified revalidation keeps deletes correct.
+    response.headers_mut().insert(
+        actix_web::http::header::CACHE_CONTROL,
+        actix_web::http::header::HeaderValue::from_static("public, no-cache"),
+    );
+    Ok(response)
 }

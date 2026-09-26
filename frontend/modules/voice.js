@@ -1,6 +1,6 @@
 import { store } from './store.js';
 import { $ } from './utils.js';
-import { playNotificationSound, buildFileUrl, el } from './utils.js';
+import { playNotificationSound, buildAvatarUrl, el } from './utils.js';
 import { sharePlay } from './shareplay.js';
 
 let sharedAudioCtx = null;
@@ -212,7 +212,7 @@ export function updateCallUI() {
                 const info = el('div', { class: 'call-participant-info' });
                 const avatar = el('div', { class: 'avatar' });
                 if (u && u.avatar_file_id) {
-                    avatar.appendChild(el('img', { src: buildFileUrl(u.avatar_file_id, 'avatar') }));
+                    avatar.appendChild(el('img', { src: buildAvatarUrl(u.avatar_file_id) }));
                 }
                 info.appendChild(avatar);
                 let isConnected = uid === store.user.id;
@@ -287,7 +287,7 @@ export function updateCallUI() {
                 if (u && avatar) {
                     const img = avatar.querySelector('img');
                     if (u.avatar_file_id) {
-                        const newUrl = buildFileUrl(u.avatar_file_id, 'avatar');
+                        const newUrl = buildAvatarUrl(u.avatar_file_id);
                         if (!img || img.src !== newUrl) {
                             avatar.replaceChildren(el('img', { src: newUrl, alt: u.username || 'avatar' }));
                         }
@@ -370,7 +370,7 @@ export function updateCallUI() {
                         if (!u) return;
                         const icon = el('div', { class: 'participant-icon', title: u.username });
                         if (u.avatar_file_id) {
-                            icon.appendChild(el('img', { src: buildFileUrl(u.avatar_file_id, 'avatar'), alt: u.username }));
+                            icon.appendChild(el('img', { src: buildAvatarUrl(u.avatar_file_id), alt: u.username }));
                         }
                         iconsDiv.appendChild(icon);
                     });

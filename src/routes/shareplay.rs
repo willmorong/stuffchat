@@ -98,14 +98,7 @@ pub async fn get_thumbnail_by_id(
     match res {
         Ok(Ok(Some(file_path))) => {
             let path = PathBuf::from(&file_path);
-            if !path.exists() {
-                log::error!("Thumbnail file does not exist: {}", file_path);
-                return Err(actix_web::error::ErrorNotFound(format!(
-                    "Thumbnail file not found: {}",
-                    file_path
-                )));
-            }
-            Ok(NamedFile::open(path)?)
+            Ok(NamedFile::open_async(path).await?)
         }
         Ok(Ok(None)) => {
             log::warn!("Thumbnail for item ID {} not found", item_id);

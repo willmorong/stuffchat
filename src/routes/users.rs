@@ -19,52 +19,73 @@ pub(crate) async fn save_avatar_from_multipart(
     mut payload: Multipart,
 ) -> Result<crate::routes::files::SavedFile, ApiError> {
     use crate::avatar::{AVATAR_MIME_TYPE, AVATAR_ORIGINAL_NAME, process_avatar_upload};
-    use crate::routes::files::{read_multipart_file, save_file_bytes};
+    use crate::image_processing::{atomic_write, run_image_job};
+    use crate::routes::files::{SavedFile, read_multipart_file};
 
-    let mut saved: Option<crate::routes::files::SavedFile> = None;
-    while let Some(item) = payload
+    let field = payload
         .try_next()
         .await
         .map_err(|_| ApiError::BadRequest("invalid multipart".into()))?
+        .ok_or_else(|| ApiError::BadRequest("no file".into()))?;
+    let uploaded = read_multipart_file(cfg, field).await?;
+    if payload
+        .try_next()
+        .await
+        .map_err(|_| ApiError::BadRequest("invalid multipart".into()))?
+        .is_some()
     {
-        if saved.is_some() {
-            return Err(ApiError::BadRequest("too many files".into()));
-        }
-        let uploaded = read_multipart_file(cfg, item).await?;
-        let processed = process_avatar_upload(&uploaded.data, &uploaded.original_name)?;
-        saved = Some(
-            save_file_bytes(
-                cfg,
-                db,
-                user_id,
-                AVATAR_ORIGINAL_NAME,
-                "avif",
-                Some(AVATAR_MIME_TYPE),
-                &processed.bytes,
-            )
-            .await?,
-        );
+        return Err(ApiError::BadRequest("too many files".into()));
     }
-
-    let saved = saved.ok_or(ApiError::BadRequest("no file".into()))?;
-    sqlx::query(
-        "INSERT INTO profile_pictures(user_id, file_id, set_at) VALUES (?, ?, ?)
-         ON CONFLICT(user_id) DO UPDATE SET file_id = excluded.file_id, set_at = excluded.set_at",
-    )
-    .bind(user_id)
-    .bind(&saved.file_id)
-    .bind(chrono::Utc::now())
-    .execute(&db.0)
+    let id = uuid::Uuid::new_v4().to_string();
+    let source_id = uuid::Uuid::new_v4().to_string();
+    let stored = format!("{id}.avif");
+    let source_stored = format!("{source_id}.original");
+    let path = std::path::Path::new(&cfg.uploads_dir).join(&stored);
+    let source_path = std::path::Path::new(&cfg.uploads_dir).join(&source_stored);
+    let path_job = path.clone();
+    let source_path_job = source_path.clone();
+    let source_name = uploaded.original_name.clone();
+    let source_size = uploaded.data.len() as i64;
+    let source_mime = infer::get(&uploaded.data).map(|kind| kind.mime_type().to_owned());
+    let size = run_image_job(move || {
+        let processed = process_avatar_upload(&uploaded.data, &uploaded.original_name)?;
+        atomic_write(&source_path_job, &uploaded.data)?;
+        if let Err(err) = atomic_write(&path_job, &processed.bytes) {
+            let _ = std::fs::remove_file(source_path_job);
+            return Err(err);
+        }
+        Ok(processed.bytes.len() as i64)
+    })
     .await?;
 
-    Ok(saved)
+    let result: Result<(), sqlx::Error> = async {
+        let mut tx = db.0.begin().await?;
+        let now = chrono::Utc::now();
+        sqlx::query("INSERT INTO files(id, user_id, original_name, stored_name, mime_type, size_bytes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+            .bind(&source_id).bind(user_id).bind(&source_name).bind(&source_stored).bind(source_mime).bind(source_size).bind(now)
+            .execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO files(id, user_id, original_name, stored_name, mime_type, size_bytes, created_at, original_file_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+            .bind(&id).bind(user_id).bind(AVATAR_ORIGINAL_NAME).bind(&stored).bind(AVATAR_MIME_TYPE).bind(size).bind(now).bind(&source_id)
+            .execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO profile_pictures(user_id, file_id, set_at) VALUES (?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET file_id = excluded.file_id, set_at = excluded.set_at")
+            .bind(user_id).bind(&id).bind(now).execute(&mut *tx).await?;
+        sqlx::query("UPDATE users SET avatar_file_id = ?, updated_at = ? WHERE id = ?")
+            .bind(&id).bind(now).bind(user_id).execute(&mut *tx).await?;
+        tx.commit().await
+    }.await;
+    if let Err(err) = result {
+        let _ = tokio::fs::remove_file(path).await;
+        let _ = tokio::fs::remove_file(source_path).await;
+        return Err(err.into());
+    }
+    Ok(SavedFile { file_id: id })
 }
 
 pub async fn me(
     db: web::Data<Db>,
     user: super::super::auth::AuthUser,
 ) -> Result<HttpResponse, ApiError> {
-    let row = sqlx::query("SELECT id, username, email, avatar_file_id, created_at, updated_at FROM users WHERE id = ?")
+    let row = sqlx::query("SELECT u.id, u.username, u.email, u.avatar_file_id, u.created_at, u.updated_at, f.original_file_id FROM users u LEFT JOIN files f ON f.id = u.avatar_file_id WHERE u.id = ?")
         .bind(&user.user_id)
         .fetch_optional(&db.0).await?;
     let row = row.ok_or(ApiError::NotFound)?;
@@ -94,6 +115,7 @@ pub async fn me(
         "username": row.get::<String,_>("username"),
         "email": row.get::<Option<String>,_>("email"),
         "avatar_file_id": row.get::<Option<String>,_>("avatar_file_id"),
+        "avatar_has_original": row.get::<Option<String>,_>("original_file_id").is_some(),
         "created_at": row.get::<chrono::DateTime<chrono::Utc>,_>("created_at"),
         "updated_at": row.get::<chrono::DateTime<chrono::Utc>,_>("updated_at"),
         "permissions": permissions,
@@ -185,13 +207,6 @@ pub async fn upload_avatar(
     payload: Multipart,
 ) -> Result<HttpResponse, ApiError> {
     let saved = save_avatar_from_multipart(&cfg, &db, &user.user_id, payload).await?;
-    sqlx::query("UPDATE users SET avatar_file_id = ?, updated_at = ? WHERE id = ?")
-        .bind(&saved.file_id)
-        .bind(chrono::Utc::now())
-        .bind(&user.user_id)
-        .execute(&db.0)
-        .await?;
-
     // Broadcast profile update
     chat.do_send(BroadcastAll {
         payload: serde_json::json!({

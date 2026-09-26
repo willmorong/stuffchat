@@ -60,6 +60,9 @@ export const buildFileUrl = (id, filename = 'file') => {
     return `${store.baseUrl}/files/${encodeURIComponent(id)}/${safe}`;
 };
 
+// Avatar derivatives use immutable file IDs; originals remain downloadable.
+export const buildAvatarUrl = (id, size = 128) => `${buildFileUrl(id, 'avatar')}?size=${size}`;
+
 // Normalize server-provided file_url into an absolute URL
 export const absFileUrl = (file_url) => {
     if (!file_url) return '';

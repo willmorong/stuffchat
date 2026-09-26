@@ -135,7 +135,7 @@ async fn png_message_attachment_preview_is_stored_and_served_as_avif() {
     .await;
     let file_id = upload_response["file_id"].as_str().expect("file id");
 
-    let thumbnail_path = stuffchat::thumbnail::thumbnail_path(&ctx.cfg, file_id);
+    let thumbnail_path = stuffchat::thumbnail::thumbnail_path(&ctx.cfg, file_id, "avif");
     assert!(thumbnail_path.exists());
     let thumbnail_bytes = std::fs::read(&thumbnail_path).expect("read thumbnail");
     assert_eq!(thumbnail_bytes.get(4..12), Some(&b"ftypavif"[..]));

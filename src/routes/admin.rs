@@ -222,12 +222,6 @@ pub async fn upload_user_avatar(
     let saved =
         crate::routes::users::save_avatar_from_multipart(&cfg, &db, &target_id, payload).await?;
 
-    sqlx::query("UPDATE users SET avatar_file_id = ?, updated_at = ? WHERE id = ?")
-        .bind(&saved.file_id)
-        .bind(chrono::Utc::now())
-        .bind(&target_id)
-        .execute(&db.0)
-        .await?;
     admin_log::record_admin_log(
         &db.0,
         &user.user_id,
