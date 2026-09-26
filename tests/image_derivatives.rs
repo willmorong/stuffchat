@@ -5,7 +5,7 @@ use common::{auth_token, grant_role, insert_channel, insert_user, test_context};
 use image::{Delay, DynamicImage, Frame, ImageFormat, Rgba, RgbaImage};
 use serde_json::Value;
 use std::{io::Cursor, path::Path, process::Command};
-use stuffchat::image_processing::{ImageOptions, MAX_FRAMES, process_image};
+use stuffchat::image_processing::{ImageOptions, process_image};
 use stuffchat::models::role::{PERM_MANAGE_EMOJIS, PERM_POST_MESSAGES, PERM_UPLOAD_FILES};
 
 macro_rules! app {
@@ -40,6 +40,10 @@ fn still(format: ImageFormat) -> Vec<u8> {
 }
 
 fn gif(frame_count: usize) -> Vec<u8> {
+    gif_with_delays(frame_count, |i| 100 + 100 * (i % 2) as u32)
+}
+
+fn gif_with_delays(frame_count: usize, delay: impl Fn(usize) -> u32) -> Vec<u8> {
     let mut bytes = Vec::new();
     {
         let mut encoder = image::codecs::gif::GifEncoder::new(&mut bytes);
@@ -54,7 +58,7 @@ fn gif(frame_count: usize) -> Vec<u8> {
                     pixels,
                     0,
                     0,
-                    Delay::from_numer_denom_ms(100 + 100 * (i % 2) as u32, 1),
+                    Delay::from_numer_denom_ms(delay(i), 1),
                 ))
                 .unwrap();
         }
@@ -80,6 +84,16 @@ fn assert_animation(path: &Path, width: u32, height: u32) {
 }
 
 fn assert_animation_duration(path: &Path, width: u32, height: u32, expected_seconds: f64) {
+    assert_animation_metadata(path, width, height, expected_seconds, 2);
+}
+
+fn assert_animation_metadata(
+    path: &Path,
+    width: u32,
+    height: u32,
+    expected_seconds: f64,
+    frames: usize,
+) {
     let output = Command::new("avifdec")
         .arg("--info")
         .arg(path)
@@ -91,7 +105,10 @@ fn assert_animation_duration(path: &Path, width: u32, height: u32, expected_seco
         String::from_utf8_lossy(&output.stderr)
     );
     let info = String::from_utf8_lossy(&output.stdout);
-    assert!(info.contains("Image Sequence Frames: (2"), "{info}");
+    assert!(
+        info.contains(&format!("Image Sequence Frames: ({frames}")),
+        "{info}"
+    );
     assert!(info.contains(&format!("{width}x{height}")), "{info}");
     let output = Command::new("ffprobe")
         .args([
@@ -207,8 +224,33 @@ async fn gif_apng_and_webp_are_not_flattened() {
 }
 
 #[actix_web::test]
+async fn long_animations_exceeding_previous_limits_convert() {
+    if !tools_available() {
+        eprintln!("skipping: install image tools");
+        return;
+    }
+    let ctx = test_context().await;
+    // Ten minutes at 20 fps exercises long argument lists and encoder logs.
+    // Keep resolution small so this stays practical as a regression test.
+    let image = process_image(&gif_with_delays(12_000, |_| 50), "long.gif", options(16)).unwrap();
+    assert_eq!(image.mime, "image/avif");
+    let path = ctx.root_dir.join("many-frames.avif");
+    std::fs::write(&path, image.bytes).unwrap();
+    assert_animation_metadata(&path, 16, 8, 600.0, 12_000);
+    // Ten minutes of playback, including an AVIF decode/re-encode roundtrip.
+    let image =
+        process_image(&gif_with_delays(2, |_| 300_000), "cartoon.gif", options(16)).unwrap();
+    let path = ctx.root_dir.join("cartoon.avif");
+    std::fs::write(&path, &image.bytes).unwrap();
+    assert_animation_duration(&path, 16, 8, 600.0);
+    let image = process_image(&image.bytes, "cartoon.avif", options(8)).unwrap();
+    std::fs::write(&path, image.bytes).unwrap();
+    assert_animation_duration(&path, 8, 4, 600.0);
+}
+
+#[actix_web::test]
 async fn oversized_animation_is_rejected_and_small_png_is_not_inflated() {
-    let result = process_image(&gif(MAX_FRAMES + 1), "x.gif", options(16));
+    let result = process_image(&gif_with_delays(3, |_| 600_000), "x.gif", options(16));
     assert!(result.is_err());
     let result = process_image(&still(ImageFormat::Png), "x.png", options(16)).unwrap();
     assert_eq!(result.mime, "image/png");

@@ -326,6 +326,8 @@ Returned by `POST /api/auth/register`, `/login`, `/refresh`:
 
 Message payloads (including live events) include nullable `file_mime` and `preview_url`. Clients should use `preview_url` for inline display and `file_url` for opening/downloading the untouched attachment, regardless of filename extension.
 
+Animation processing allows up to 36,000 frames, 20 minutes of playback, and 100 billion cumulative source pixels, with two-hour budgets for frame preparation and AVIF encoding. Individual frames retain the 32-megapixel / 8192-pixel dimension limits. Resized frames are staged on temporary disk; long conversions can keep upload or preview requests open, so reverse-proxy timeouts may need adjustment. Existing `.original` fallback markers must be removed to retry previously rejected uploads.
+
 Attachment previews are cached directly in `uploads/thumbnails/` as `{file_id}-preview.avif` or `{file_id}-preview.png`. A `{file_id}-preview.original` marker records when the original should be served. Legacy caches are ignored and regenerated on demand.
 
 **Avatar files:** `/files/{avatar_file_id}/avatar?size=64|128|256` serves a cached cropped AVIF variant (falling back to the main avatar if processing fails). `?original=true` downloads the source with its original filename/MIME, or the existing avatar for legacy uploads without a source. `/api/users/me` includes `avatar_has_original`. New avatar originals and display files are committed together.

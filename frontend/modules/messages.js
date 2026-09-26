@@ -209,17 +209,21 @@ function renderAttachment(message) {
                         if (settled) return;
                         objectUrl = URL.createObjectURL(blob);
                         img.src = objectUrl;
+                        setTimeout(fail, 65000);
                         setTimeout(() => {
                             if (objectUrl) URL.revokeObjectURL(objectUrl);
                         }, 60000);
                     })
                     .catch(() => {
-                        if (!settled) img.src = url;
+                        if (!settled) {
+                            img.src = url;
+                            setTimeout(fail, 65000);
+                        }
                     });
             } else {
                 img.src = url;
+                setTimeout(fail, 65000);
             }
-            setTimeout(fail, 65000);
         });
 
     const createMedia = (tag) => new Promise((resolve, reject) => {

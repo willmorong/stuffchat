@@ -7,11 +7,15 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub const MAX_PIXELS: u64 = 32_000_000;
-pub const MAX_FRAMES: usize = 120;
-pub const MAX_ANIMATION_MS: u64 = 30_000;
+// Enough for ten minutes at 60 fps, or longer cartoons at lower frame rates.
+pub const MAX_FRAMES: usize = 36_000;
+pub const MAX_ANIMATION_MS: u64 = 20 * 60 * 1000;
 const ANIMATION_TIMESCALE: u64 = 1000;
 const DEFAULT_FRAME_DURATION_MS: u64 = 100;
-const MAX_ANIMATION_PIXELS: u64 = 256_000_000;
+// Cumulative decoded source pixels, not simultaneous memory allocation.
+const MAX_ANIMATION_PIXELS: u64 = 100_000_000_000;
+const ANIMATION_PROCESSING_SECS: u64 = 2 * 60 * 60;
+const MAX_TOOL_OUTPUT_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 pub struct ImageOptions {
@@ -223,7 +227,9 @@ fn native_animation(
         }
         let frame = frame.map_err(image_error)?;
         total_pixels += u64::from(frame.buffer().width()) * u64::from(frame.buffer().height());
-        if total_pixels > MAX_ANIMATION_PIXELS || started.elapsed().as_secs() >= 60 {
+        if total_pixels > MAX_ANIMATION_PIXELS
+            || started.elapsed().as_secs() >= ANIMATION_PROCESSING_SECS
+        {
             return Err(ApiError::BadRequest(
                 "animation exceeds processing budget".into(),
             ));
@@ -240,7 +246,7 @@ fn native_animation(
         if index == 0 {
             first = Some(img.clone());
         }
-        let path = temp.frame_dir.join(format!("frame-{index:06}.png"));
+        let path = temp.frame_dir.join(format!("{index}.png"));
         img.save(&path).map_err(image_error)?;
         paths.push(path);
         durations.push(duration);
@@ -374,12 +380,12 @@ fn process_avif(
     // Decode and resize one frame at a time, rather than extracting potentially
     // gigabytes of full-resolution PNGs before applying limits.
     for index in 0..durations.len() {
-        if started.elapsed().as_secs() >= 60 {
+        if started.elapsed().as_secs() >= ANIMATION_PROCESSING_SECS {
             return Err(ApiError::BadRequest(
                 "animation exceeds processing budget".into(),
             ));
         }
-        let path = temp.frame_dir.join(format!("frame-{index:06}.png"));
+        let path = temp.frame_dir.join(format!("{index}.png"));
         decode_avif(&temp.input, &path, index)?;
         let bytes = std::fs::read(&path).map_err(|_| ApiError::Internal)?;
         let mut reader = ImageReader::new(Cursor::new(bytes))
@@ -436,15 +442,27 @@ fn encode_animated_avif(
         .arg("--ignore-xmp")
         .arg("--ignore-profile");
 
+    // Relative, short filenames keep long sequences below OS argument limits.
+    let frame_dir = frame_paths
+        .first()
+        .and_then(|path| path.parent())
+        .ok_or(ApiError::Internal)?;
+    command.current_dir(frame_dir);
+    let mut previous_duration = None;
     for (path, duration) in frame_paths.iter().zip(durations.iter()) {
-        command
-            .arg("--duration")
-            .arg(duration.to_string())
-            .arg(path);
+        if previous_duration != Some(duration) {
+            command.arg("--duration").arg(duration.to_string());
+            previous_duration = Some(duration);
+        }
+        command.arg(path.file_name().ok_or(ApiError::Internal)?);
     }
     command.arg(output_path);
 
-    let output = run_command(&mut command).map_err(|err| {
+    let output = run_command_with_timeout(
+        &mut command,
+        std::time::Duration::from_secs(ANIMATION_PROCESSING_SECS),
+    )
+    .map_err(|err| {
         log::error!("failed to run avifenc for animated image: {err:?}");
         ApiError::BadRequest("animated images require avifenc".into())
     })?;
@@ -645,8 +663,8 @@ fn run_command_with_timeout(
         .spawn()?;
     let start = Instant::now();
     let status = loop {
-        if std::fs::metadata(&temp.input).is_ok_and(|meta| meta.len() > 1024 * 1024)
-            || std::fs::metadata(&temp.output).is_ok_and(|meta| meta.len() > 64 * 1024)
+        if std::fs::metadata(&temp.input).is_ok_and(|meta| meta.len() > MAX_TOOL_OUTPUT_BYTES)
+            || std::fs::metadata(&temp.output).is_ok_and(|meta| meta.len() > MAX_TOOL_OUTPUT_BYTES)
         {
             let _ = child.kill();
             let _ = child.wait();
@@ -666,11 +684,11 @@ fn run_command_with_timeout(
     };
     let mut stdout = Vec::new();
     File::open(&temp.input)?
-        .take(1024 * 1024)
+        .take(MAX_TOOL_OUTPUT_BYTES)
         .read_to_end(&mut stdout)?;
     let mut stderr = Vec::new();
     File::open(&temp.output)?
-        .take(64 * 1024)
+        .take(MAX_TOOL_OUTPUT_BYTES)
         .read_to_end(&mut stderr)?;
     Ok(std::process::Output {
         status,
