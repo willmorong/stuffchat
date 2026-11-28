@@ -1,16 +1,29 @@
 import { store } from './store.js';
-import { $ } from './utils.js';
-import { playNotificationSound, buildAvatarUrl, el } from './utils.js';
+import { apiFetch } from './api.js';
+import { $, playNotificationSound, buildAvatarUrl, el } from './utils.js';
 import { sharePlay } from './shareplay.js';
 import { activities } from './activities/index.js';
 
+const DEFAULT_ICE_SERVERS = [
+    {
+        urls: [
+            'stun:stun.l.google.com:19302',
+            'stun:stun1.l.google.com:19302',
+            'stun:stun.cloudflare.com:3478'
+        ]
+    }
+];
+
+const CONNECT_TIMEOUT_MS = 8000;
+const DISCONNECTED_GRACE_MS = 2500;
+const RECOVERY_BACKOFF_MS = [5000, 8000, 12000];
+const SPEAKING_POLL_INTERVAL_MS = 60;
+
 let sharedAudioCtx = null;
+const peerSessions = new Map(); // pcId -> PeerSession
 
 /**
- * Converts a linear slider value (0–2) to a perceptual gain value using an x³
- * curve.  Human hearing is logarithmic, so a linear slider→gain mapping makes
- * the 0–100% range feel huge and 100–200% barely noticeable.  The cubic curve
- * gives fine control at low volumes and a clearly audible boost above 100%.
+ * Converts a linear slider value (0-2) to a perceptual gain value using an x^3 curve.
  */
 function sliderToGain(sliderVal) {
     if (sliderVal <= 0) return 0;
@@ -18,9 +31,7 @@ function sliderToGain(sliderVal) {
 }
 
 /**
- * Returns the shared audio context, creating it if needed.
- * Recreates the context if the previous one was closed.
- * Awaits resume() to guarantee the context is active before use.
+ * Returns the shared AudioContext, creating/resuming it as needed.
  */
 async function getAudioCtx() {
     if (!sharedAudioCtx || sharedAudioCtx.state === 'closed') {
@@ -38,103 +49,96 @@ async function getAudioCtx() {
 }
 
 /**
- * Periodically calculates and updates the visual volume indicator for a stream.
- * Use VolumeMonitor.create(stream, element) to construct.
+ * Shared speaking-level monitor that drives avatar outline indicators on a single throttled timer.
  */
-class VolumeMonitor {
+class SpeakingMonitor {
     constructor() {
-        this.running = false;
-        this.lastBorderSize = -1;
+        this.entries = new Map(); // uid -> { stream, element, source, analyser, dataArray, lastBorder }
         this.intervalId = null;
     }
 
-    static async create(stream, element) {
-        const monitor = new VolumeMonitor();
-        monitor.stream = stream;
-        monitor.element = element;
-        monitor.audioCtx = await getAudioCtx();
-        monitor.analyser = monitor.audioCtx.createAnalyser();
-        monitor.source = monitor.audioCtx.createMediaStreamSource(stream);
-        monitor.source.connect(monitor.analyser);
-        monitor.analyser.fftSize = 256;
-        monitor.dataArray = new Uint8Array(monitor.analyser.frequencyBinCount);
-        monitor.running = true;
-        monitor.intervalId = setInterval(() => monitor.update(), 16);
-        return monitor;
+    async attach(uid, stream, element) {
+        const existing = this.entries.get(uid);
+        if (existing && existing.stream === stream) {
+            existing.element = element;
+            return;
+        }
+        this.detach(uid);
+
+        try {
+            const audioCtx = await getAudioCtx();
+            const analyser = audioCtx.createAnalyser();
+            analyser.fftSize = 256;
+            const source = audioCtx.createMediaStreamSource(stream);
+            source.connect(analyser);
+
+            // Guard against detach/leave while awaiting getAudioCtx()
+            if (!store.inCall) {
+                source.disconnect();
+                analyser.disconnect();
+                return;
+            }
+
+            this.entries.set(uid, {
+                stream,
+                element,
+                source,
+                analyser,
+                dataArray: new Uint8Array(analyser.frequencyBinCount),
+                lastBorder: -1
+            });
+            this.ensureRunning();
+        } catch (e) {
+            console.warn(`Failed to attach speaking monitor for ${uid}:`, e);
+        }
     }
 
-    update() {
-        if (!this.running) return;
-
-        this.analyser.getByteFrequencyData(this.dataArray);
-        let sum = 0;
-        for (let i = 0; i < this.dataArray.length; i++) {
-            sum += this.dataArray[i];
+    detach(uid) {
+        const entry = this.entries.get(uid);
+        if (!entry) return;
+        try { entry.source.disconnect(); } catch { }
+        try { entry.analyser.disconnect(); } catch { }
+        if (entry.element) {
+            entry.element.style.outline = 'none';
         }
-        const average = sum / this.dataArray.length;
-
-        const borderSize = Math.round(Math.min(5, (average / 30) * 5));
-        if (borderSize !== this.lastBorderSize) {
-            this.element.style.outline = borderSize > 0
-                ? `${borderSize}px solid var(--accent-2)`
-                : 'none';
-            this.lastBorderSize = borderSize;
-        }
-    }
-
-    stop() {
-        this.running = false;
-        if (this.intervalId) {
+        this.entries.delete(uid);
+        if (this.entries.size === 0 && this.intervalId) {
             clearInterval(this.intervalId);
             this.intervalId = null;
         }
-        if (this.source) {
-            this.source.disconnect();
+    }
+
+    clear() {
+        for (const uid of Array.from(this.entries.keys())) {
+            this.detach(uid);
         }
-        if (this.analyser) {
-            this.analyser.disconnect();
-        }
-        this.element.style.boxShadow = 'none';
+    }
+
+    ensureRunning() {
+        if (this.intervalId) return;
+        this.intervalId = setInterval(() => {
+            if (document.hidden) return;
+            for (const entry of this.entries.values()) {
+                if (!entry.element || !entry.element.isConnected) continue;
+                entry.analyser.getByteFrequencyData(entry.dataArray);
+                let sum = 0;
+                for (let i = 0; i < entry.dataArray.length; i++) {
+                    sum += entry.dataArray[i];
+                }
+                const avg = sum / entry.dataArray.length;
+                const borderSize = Math.round(Math.min(5, (avg / 30) * 5));
+                if (borderSize !== entry.lastBorder) {
+                    entry.element.style.outline = borderSize > 0
+                        ? `${borderSize}px solid var(--accent-2)`
+                        : 'none';
+                    entry.lastBorder = borderSize;
+                }
+            }
+        }, SPEAKING_POLL_INTERVAL_MS);
     }
 }
 
-const negotiationState = new Map();
-const PEER_CONNECT_TIMEOUT_MS = 15000;
-const PEER_RECOVERY_RETRY_MS = 12000;
-
-/**
- * Retrieves or initializes the perfect negotiation state for a peer connection.
- */
-function getNegotiationState(pcId) {
-    if (!negotiationState.has(pcId)) {
-        negotiationState.set(pcId, {
-            makingOffer: false,
-            ignoreOffer: false,
-            isSettingRemoteAnswerPending: false,
-            polite: false,
-            initialOfferer: false,
-            pendingCandidates: [],
-            negotiating: false,
-            needsNegotiation: false,
-            needsIceRestart: false,
-            recoveryTimer: null,
-            connectTimer: null
-        });
-    }
-    return negotiationState.get(pcId);
-}
-
-/**
- * Clears the negotiation state for a specific peer connection.
- */
-function cleanupNegotiationState(pcId) {
-    const state = negotiationState.get(pcId);
-    if (state) {
-        if (state.recoveryTimer) clearTimeout(state.recoveryTimer);
-        if (state.connectTimer) clearTimeout(state.connectTimer);
-    }
-    negotiationState.delete(pcId);
-}
+const speakingMonitor = new SpeakingMonitor();
 
 function endpointId(userId, sessionId) {
     return `${userId || ''}:${sessionId || ''}`;
@@ -144,14 +148,865 @@ function localEndpointId() {
     return endpointId(store.user?.id, store.sessionId);
 }
 
-function isLocalInitialOfferer(targetUserId, targetSessionId) {
-    return localEndpointId() > endpointId(targetUserId, targetSessionId);
+function isPeerDesired(pcId) {
+    if (!store.inCall || !store.callChannelId) return false;
+    const users = store.voiceUsers.get(store.callChannelId);
+    return !!users && users.has(pcId);
 }
 
-function isPeerStillDesired(pcId) {
-    if (!store.inCall || !store.callChannelId) return false;
-    const usersInCall = store.voiceUsers.get(store.callChannelId) || new Set();
-    return usersInCall.has(pcId);
+async function loadIceServers() {
+    if (Array.isArray(store.iceServers) && store.iceServers.length > 0) {
+        return store.iceServers;
+    }
+    try {
+        const res = await apiFetch('/api/call/config');
+        if (res && Array.isArray(res.ice_servers) && res.ice_servers.length > 0) {
+            store.iceServers = res.ice_servers;
+            return store.iceServers;
+        }
+    } catch (e) {
+        console.warn('Failed to fetch ICE server config, using defaults:', e);
+    }
+    store.iceServers = DEFAULT_ICE_SERVERS;
+    return store.iceServers;
+}
+
+function sendSignal(toUserId, toSessionId, data) {
+    if (store.ws && store.ws.readyState === WebSocket.OPEN && store.callChannelId) {
+        store.ws.send(JSON.stringify({
+            type: 'webrtc_signal',
+            channel_id: store.callChannelId,
+            to_user_id: toUserId,
+            to_session_id: toSessionId,
+            data
+        }));
+    }
+}
+
+/**
+ * Clean, CRLF-preserving SDP helper that configures Opus fmtp parameters without touching video lines.
+ */
+function optimizeOpusSdp(sdp) {
+    if (!sdp) return sdp;
+    const eol = sdp.includes('\r\n') ? '\r\n' : '\n';
+    const lines = sdp.split(eol);
+
+    let opusPt = null;
+    for (const line of lines) {
+        const match = /^a=rtpmap:(\d+)\s+opus\/48000\/2/i.exec(line);
+        if (match) {
+            opusPt = match[1];
+            break;
+        }
+    }
+    if (!opusPt) return sdp;
+
+    const desiredParams = {
+        useinbandfec: '1',
+        usedtx: '1',
+        maxaveragebitrate: '128000'
+    };
+
+    const fmtpPrefix = `a=fmtp:${opusPt} `;
+    let foundFmtp = false;
+    for (let i = 0; i < lines.length; i++) {
+        if (lines[i].startsWith(fmtpPrefix)) {
+            const rawParams = lines[i].slice(fmtpPrefix.length).split(';').filter(Boolean);
+            const paramMap = new Map();
+            for (const kv of rawParams) {
+                const idx = kv.indexOf('=');
+                if (idx >= 0) {
+                    paramMap.set(kv.slice(0, idx).trim(), kv.slice(idx + 1).trim());
+                } else {
+                    paramMap.set(kv.trim(), null);
+                }
+            }
+            for (const [k, v] of Object.entries(desiredParams)) {
+                paramMap.set(k, v);
+            }
+            const serialized = Array.from(paramMap.entries())
+                .map(([k, v]) => (v === null ? k : `${k}=${v}`))
+                .join(';');
+            lines[i] = `${fmtpPrefix}${serialized}`;
+            foundFmtp = true;
+            break;
+        }
+    }
+
+    if (!foundFmtp) {
+        const rtpmapPrefix = `a=rtpmap:${opusPt} `;
+        const rtpmapIdx = lines.findIndex(l => l.startsWith(rtpmapPrefix));
+        if (rtpmapIdx >= 0) {
+            lines.splice(
+                rtpmapIdx + 1,
+                0,
+                `a=fmtp:${opusPt} maxaveragebitrate=128000;stereo=0;useinbandfec=1;usedtx=1`
+            );
+        }
+    }
+
+    return lines.join(eol);
+}
+
+/**
+ * Prefers Opus on an audio transceiver using standard RTCRtpTransceiver.setCodecPreferences.
+ */
+function configureAudioSender(sender, pc) {
+    const transceiver = pc.getTransceivers().find(t => t.sender === sender);
+    if (!transceiver || typeof transceiver.setCodecPreferences !== 'function') return;
+    const capabilities = RTCRtpSender.getCapabilities?.('audio');
+    if (!capabilities?.codecs?.length) return;
+
+    const opus = capabilities.codecs.filter(c => c.mimeType.toLowerCase() === 'audio/opus');
+    if (opus.length === 0) return;
+    const others = capabilities.codecs.filter(c => c.mimeType.toLowerCase() !== 'audio/opus');
+    try {
+        transceiver.setCodecPreferences([...opus, ...others]);
+    } catch (e) {
+        console.warn('Could not set audio codec preferences:', e);
+    }
+}
+
+/**
+ * Configures video codec preferences and sender bitrate/framerate parameters.
+ */
+async function configureVideoSender(sender, pc, kind = 'screen') {
+    const transceiver = pc.getTransceivers().find(t => t.sender === sender);
+    if (transceiver && typeof transceiver.setCodecPreferences === 'function') {
+        const capabilities = RTCRtpSender.getCapabilities?.('video');
+        if (capabilities?.codecs?.length) {
+            const codecs = capabilities.codecs.slice();
+            const order = [];
+            if (store.preferAV1) order.push('video/av1');
+            if (store.preferVP9) order.push('video/vp9');
+            order.push('video/h264');
+
+            codecs.sort((a, b) => {
+                const aMime = a.mimeType.toLowerCase();
+                const bMime = b.mimeType.toLowerCase();
+                const aIdx = order.indexOf(aMime);
+                const bIdx = order.indexOf(bMime);
+                return (aIdx === -1 ? 999 : aIdx) - (bIdx === -1 ? 999 : bIdx);
+            });
+            try {
+                transceiver.setCodecPreferences(codecs);
+            } catch (e) {
+                console.warn('Could not set video codec preferences:', e);
+            }
+        }
+    }
+
+    try {
+        const params = sender.getParameters();
+        if (!params.encodings || params.encodings.length === 0) {
+            params.encodings = [{}];
+        }
+        if (kind === 'camera') {
+            params.encodings[0].maxBitrate = 2500000;
+            params.encodings[0].maxFramerate = 30;
+        } else {
+            params.encodings[0].maxBitrate = 8000000;
+            params.encodings[0].maxFramerate = 60;
+        }
+        params.encodings[0].networkPriority = 'high';
+        await sender.setParameters(params);
+    } catch (e) {
+        console.warn('Could not set video sender parameters:', e);
+    }
+}
+
+/**
+ * Manages a single remote peer connection with serialized Perfect Negotiation,
+ * generation tagging, and fast escalating ICE-restart -> full-rebuild recovery.
+ */
+class PeerSession {
+    constructor(userId, sessionId, iceServers) {
+        this.userId = userId;
+        this.sessionId = sessionId;
+        this.pcId = endpointId(userId, sessionId);
+        this.iceServers = iceServers;
+        this.polite = localEndpointId() < this.pcId;
+        this.generation = 1;
+        this.closed = false;
+
+        this.pc = null;
+        this.makingOffer = false;
+        this.ignoreOffer = false;
+        this.isSettingRemoteAnswerPending = false;
+        this.needsNegotiation = false;
+        this.pendingCandidates = [];
+        this.signalChain = Promise.resolve();
+
+        this.connectTimer = null;
+        this.recoveryTimer = null;
+        this.recoveryAttempt = 0;
+
+        this.senders = {
+            mic: null,
+            camera: null,
+            screenVideo: null,
+            screenAudio: null
+        };
+
+        this.remoteAudioEl = null;
+        this.remoteAudioSource = null;
+        this.remoteAudioGain = null;
+        this.remoteScreenAudioSource = null;
+        this.remoteScreenAudioGain = null;
+        this.remoteVideoKeys = new Set();
+
+        this.createPc();
+    }
+
+    isConnected() {
+        if (!this.pc || this.closed) return false;
+        return this.pc.connectionState === 'connected' ||
+            this.pc.iceConnectionState === 'connected' ||
+            this.pc.iceConnectionState === 'completed';
+    }
+
+    clearTimers() {
+        if (this.connectTimer) {
+            clearTimeout(this.connectTimer);
+            this.connectTimer = null;
+        }
+        if (this.recoveryTimer) {
+            clearTimeout(this.recoveryTimer);
+            this.recoveryTimer = null;
+        }
+    }
+
+    teardownPcOnly() {
+        this.clearTimers();
+        this.makingOffer = false;
+        this.ignoreOffer = false;
+        this.isSettingRemoteAnswerPending = false;
+        this.needsNegotiation = false;
+        this.pendingCandidates = [];
+        this.senders = { mic: null, camera: null, screenVideo: null, screenAudio: null };
+
+        if (this.pc) {
+            this.pc.onicecandidate = null;
+            this.pc.onnegotiationneeded = null;
+            this.pc.onconnectionstatechange = null;
+            this.pc.oniceconnectionstatechange = null;
+            this.pc.onicecandidateerror = null;
+            this.pc.ontrack = null;
+            try {
+                if (this.pc.connectionState !== 'closed') {
+                    this.pc.close();
+                }
+            } catch { }
+            this.pc = null;
+        }
+        store.pcs.delete(this.pcId);
+        this.cleanupRemoteMedia();
+    }
+
+    cleanupRemoteMedia() {
+        if (this.remoteAudioEl) {
+            this.remoteAudioEl.srcObject = null;
+            this.remoteAudioEl.remove();
+            this.remoteAudioEl = null;
+        }
+        if (this.remoteAudioGain) {
+            try { this.remoteAudioGain.disconnect(); } catch { }
+            this.remoteAudioGain = null;
+        }
+        if (this.remoteAudioSource) {
+            try { this.remoteAudioSource.disconnect(); } catch { }
+            this.remoteAudioSource = null;
+        }
+        store.gainNodes.delete(this.pcId);
+        store.audioSources.delete(this.pcId);
+
+        this.cleanupScreenShareAudio();
+
+        for (const key of this.remoteVideoKeys) {
+            store.remoteVideoStreams.delete(key);
+        }
+        this.remoteVideoKeys.clear();
+    }
+
+    cleanupScreenShareAudio() {
+        if (this.remoteScreenAudioGain) {
+            try { this.remoteScreenAudioGain.disconnect(); } catch { }
+            this.remoteScreenAudioGain = null;
+        }
+        if (this.remoteScreenAudioSource) {
+            try { this.remoteScreenAudioSource.disconnect(); } catch { }
+            this.remoteScreenAudioSource = null;
+        }
+        store.screenShareGainNodes.delete(this.pcId);
+        store.screenShareAudioSources.delete(this.pcId);
+    }
+
+    createPc() {
+        const pc = new RTCPeerConnection({ iceServers: this.iceServers });
+        this.pc = pc;
+        store.pcs.set(this.pcId, pc);
+
+        const generation = this.generation;
+
+        pc.onicecandidate = (event) => {
+            if (this.closed || this.pc !== pc || !event.candidate) return;
+            sendSignal(this.userId, this.sessionId, {
+                generation,
+                candidate: event.candidate.toJSON()
+            });
+        };
+
+        pc.onnegotiationneeded = () => {
+            if (this.closed || this.pc !== pc) return;
+            this.enqueue(() => this.negotiate(false));
+        };
+
+        const handleStateChange = () => {
+            if (this.closed || this.pc !== pc) return;
+            const cs = pc.connectionState;
+            const ics = pc.iceConnectionState;
+            console.log(`Peer [${this.pcId}] gen=${this.generation} conn=${cs} ice=${ics}`);
+            updateCallUI();
+
+            if (cs === 'connected' || ics === 'connected' || ics === 'completed') {
+                this.clearTimers();
+                this.recoveryAttempt = 0;
+                updateVideoGrid();
+            } else if (cs === 'failed' || ics === 'failed') {
+                this.scheduleRecovery('failed', 0);
+            } else if (cs === 'disconnected' || ics === 'disconnected') {
+                this.scheduleRecovery('disconnected', DISCONNECTED_GRACE_MS);
+            }
+        };
+
+        pc.onconnectionstatechange = handleStateChange;
+        pc.oniceconnectionstatechange = handleStateChange;
+
+        pc.onicecandidateerror = (event) => {
+            if (event.errorCode !== 701) {
+                console.warn(`ICE candidate error [${this.pcId}]: code=${event.errorCode} text=${event.errorText}`);
+            }
+        };
+
+        pc.ontrack = (event) => {
+            if (this.closed || this.pc !== pc) return;
+            this.handleRemoteTrack(event);
+        };
+
+        this.attachLocalTracks();
+
+        this.connectTimer = setTimeout(() => {
+            this.connectTimer = null;
+            if (!this.closed && this.pc === pc && !this.isConnected() && isPeerDesired(this.pcId)) {
+                console.warn(`[${this.pcId}] Not connected after ${CONNECT_TIMEOUT_MS}ms, starting recovery`);
+                this.scheduleRecovery('connect_timeout', 0);
+            }
+        }, CONNECT_TIMEOUT_MS);
+    }
+
+    attachLocalTracks() {
+        if (!this.pc) return;
+
+        if (store.localStream) {
+            const audioTrack = store.localStream.getAudioTracks()[0];
+            if (audioTrack) {
+                this.senders.mic = this.pc.addTrack(audioTrack, store.localStream);
+                configureAudioSender(this.senders.mic, this.pc);
+            }
+        }
+
+        if (store.cameraEnabled && store.localCameraStream) {
+            const camTrack = store.localCameraStream.getVideoTracks()[0];
+            if (camTrack) {
+                this.senders.camera = this.pc.addTrack(camTrack, store.localCameraStream);
+                configureVideoSender(this.senders.camera, this.pc, 'camera');
+            }
+        }
+
+        if (store.screenSharing && store.localVideoStream) {
+            const screenTrack = store.localVideoStream.getVideoTracks()[0];
+            if (screenTrack) {
+                this.senders.screenVideo = this.pc.addTrack(screenTrack, store.localVideoStream);
+                configureVideoSender(this.senders.screenVideo, this.pc, 'screen');
+            }
+            const screenAudio = store.localVideoStream.getAudioTracks()[0];
+            if (screenAudio) {
+                this.senders.screenAudio = this.pc.addTrack(screenAudio, store.localVideoStream);
+                configureAudioSender(this.senders.screenAudio, this.pc);
+            }
+        }
+    }
+
+    enqueue(task) {
+        this.signalChain = this.signalChain
+            .then(() => {
+                if (this.closed) return;
+                return task();
+            })
+            .catch(err => {
+                console.error(`Peer task error [${this.pcId}]:`, err);
+            });
+        return this.signalChain;
+    }
+
+    async negotiate(iceRestart = false) {
+        const pc = this.pc;
+        if (this.closed || !pc || pc.connectionState === 'closed') return;
+        if (!isPeerDesired(this.pcId)) return;
+
+        // Avoid initial glare by letting only the impolite peer send the very first offer
+        if (this.polite && !pc.remoteDescription && !iceRestart) {
+            return;
+        }
+
+        if (pc.signalingState !== 'stable') {
+            this.needsNegotiation = true;
+            return;
+        }
+        this.needsNegotiation = false;
+
+        const generation = this.generation;
+        this.makingOffer = true;
+        try {
+            const offer = await pc.createOffer({ iceRestart });
+            if (this.closed || this.pc !== pc || generation !== this.generation) return;
+            offer.sdp = optimizeOpusSdp(offer.sdp);
+            await pc.setLocalDescription(offer);
+            if (this.closed || this.pc !== pc || generation !== this.generation) return;
+            sendSignal(this.userId, this.sessionId, {
+                generation,
+                sdp: pc.localDescription.toJSON()
+            });
+        } catch (e) {
+            console.error(`Negotiation error [${this.pcId}]:`, e);
+        } finally {
+            this.makingOffer = false;
+        }
+    }
+
+    scheduleRecovery(reason, delayMs) {
+        if (this.closed || this.recoveryTimer || this.isConnected()) return;
+        if (!isPeerDesired(this.pcId)) return;
+
+        this.recoveryTimer = setTimeout(() => {
+            this.recoveryTimer = null;
+            if (this.closed || this.isConnected() || !isPeerDesired(this.pcId)) return;
+
+            this.enqueue(async () => {
+                if (this.closed || this.isConnected() || !isPeerDesired(this.pcId)) return;
+
+                if (this.recoveryAttempt === 0) {
+                    console.log(`[${this.pcId}] Attempting ICE restart (${reason})`);
+                    this.recoveryAttempt += 1;
+                    await this.negotiate(true);
+                } else {
+                    console.log(`[${this.pcId}] Escalating to full peer rebuild (${reason}, attempt=${this.recoveryAttempt})`);
+                    this.recoveryAttempt += 1;
+                    await this.rebuild(this.generation + 1, true);
+                }
+
+                const nextDelay = RECOVERY_BACKOFF_MS[Math.min(this.recoveryAttempt - 1, RECOVERY_BACKOFF_MS.length - 1)];
+                this.scheduleRecovery('retry', nextDelay);
+            });
+        }, delayMs);
+    }
+
+    async rebuild(newGeneration, notifyRemote) {
+        if (this.closed) return;
+        this.generation = newGeneration;
+        this.teardownPcOnly();
+        if (notifyRemote) {
+            sendSignal(this.userId, this.sessionId, {
+                generation: this.generation,
+                reset: true
+            });
+        }
+        this.createPc();
+        updateCallUI();
+        updateVideoGrid();
+        if (!this.polite) {
+            await this.negotiate(false);
+        }
+    }
+
+    handleSignal(data) {
+        return this.enqueue(async () => {
+            if (this.closed || !data) return;
+
+            const incomingGen = typeof data.generation === 'number' ? data.generation : this.generation;
+            if (incomingGen < this.generation) {
+                return; // Discard stale signal from an older generation
+            }
+
+            if (data.reset) {
+                if (incomingGen > this.generation) {
+                    await this.rebuild(incomingGen, false);
+                }
+                return;
+            }
+
+            if (incomingGen > this.generation) {
+                await this.rebuild(incomingGen, false);
+            }
+
+            const pc = this.pc;
+            if (!pc || pc.connectionState === 'closed') return;
+
+            if (data.sdp) {
+                const description = new RTCSessionDescription(data.sdp);
+                const readyForOffer =
+                    !this.makingOffer &&
+                    (pc.signalingState === 'stable' || this.isSettingRemoteAnswerPending);
+                const offerCollision = description.type === 'offer' && !readyForOffer;
+
+                this.ignoreOffer = !this.polite && offerCollision;
+                if (this.ignoreOffer) {
+                    this.pendingCandidates = [];
+                    return;
+                }
+
+                this.isSettingRemoteAnswerPending = description.type === 'answer';
+                try {
+                    await pc.setRemoteDescription(description);
+                    if (description.type === 'answer') {
+                        this.ignoreOffer = false;
+                    }
+                } finally {
+                    this.isSettingRemoteAnswerPending = false;
+                }
+
+                if (this.pendingCandidates.length > 0) {
+                    const queued = this.pendingCandidates;
+                    this.pendingCandidates = [];
+                    for (const candidate of queued) {
+                        try {
+                            await pc.addIceCandidate(candidate);
+                        } catch (e) {
+                            if (!e.message?.includes('Unknown ufrag')) {
+                                console.warn(`Failed to add queued ICE candidate [${this.pcId}]:`, e);
+                            }
+                        }
+                    }
+                }
+
+                if (description.type === 'offer') {
+                    const answer = await pc.createAnswer();
+                    if (this.closed || this.pc !== pc) return;
+                    answer.sdp = optimizeOpusSdp(answer.sdp);
+                    await pc.setLocalDescription(answer);
+                    if (this.closed || this.pc !== pc) return;
+                    sendSignal(this.userId, this.sessionId, {
+                        generation: this.generation,
+                        sdp: pc.localDescription.toJSON()
+                    });
+                }
+
+                this.pruneInactiveRemoteVideos();
+                updateVideoGrid();
+
+                if (this.needsNegotiation && pc.signalingState === 'stable') {
+                    await this.negotiate(false);
+                }
+            } else if (data.candidate) {
+                if (this.ignoreOffer) return;
+                const candidate = new RTCIceCandidate(data.candidate);
+                if (!pc.remoteDescription || !pc.remoteDescription.type) {
+                    this.pendingCandidates.push(candidate);
+                } else {
+                    try {
+                        await pc.addIceCandidate(candidate);
+                    } catch (e) {
+                        if (!e.message?.includes('Unknown ufrag')) {
+                            console.warn(`Failed to add ICE candidate [${this.pcId}]:`, e);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    pruneInactiveRemoteVideos() {
+        if (!this.pc || this.remoteVideoKeys.size === 0) return;
+        const activeTrackIds = new Set();
+        for (const transceiver of this.pc.getTransceivers()) {
+            const track = transceiver.receiver?.track;
+            if (
+                track &&
+                track.kind === 'video' &&
+                track.readyState !== 'ended' &&
+                transceiver.currentDirection !== 'inactive' &&
+                transceiver.currentDirection !== 'sendonly'
+            ) {
+                activeTrackIds.add(track.id);
+            }
+        }
+        for (const key of Array.from(this.remoteVideoKeys)) {
+            const entry = store.remoteVideoStreams.get(key);
+            if (!entry || !entry.track || !activeTrackIds.has(entry.track.id)) {
+                this.remoteVideoKeys.delete(key);
+                store.remoteVideoStreams.delete(key);
+            }
+        }
+        if (this.remoteVideoKeys.size === 0) {
+            this.cleanupScreenShareAudio();
+        }
+    }
+
+    async handleRemoteTrack(event) {
+        const track = event.track;
+        const stream = event.streams[0] || new MediaStream([track]);
+
+        if (track.kind === 'video') {
+            const streamKey = `${this.pcId}:${track.id}`;
+            this.remoteVideoKeys.add(streamKey);
+            store.remoteVideoStreams.set(streamKey, {
+                pcId: this.pcId,
+                userId: this.userId,
+                stream,
+                track
+            });
+            updateVideoGrid();
+
+            const removeVideo = () => {
+                if (!this.remoteVideoKeys.has(streamKey)) return;
+                this.remoteVideoKeys.delete(streamKey);
+                store.remoteVideoStreams.delete(streamKey);
+                if (this.remoteVideoKeys.size === 0) {
+                    this.cleanupScreenShareAudio();
+                }
+                updateVideoGrid();
+            };
+
+            track.onended = removeVideo;
+            stream.addEventListener('removetrack', (e) => {
+                if (e.track === track) removeVideo();
+            });
+        } else if (track.kind === 'audio') {
+            const isScreenAudio = stream.getVideoTracks().length > 0;
+            if (isScreenAudio) {
+                this.cleanupScreenShareAudio();
+                try {
+                    const ctx = await getAudioCtx();
+                    if (this.closed) return;
+                    const source = ctx.createMediaStreamSource(stream);
+                    const gain = ctx.createGain();
+                    gain.gain.value = 0; // Unmuted when viewing fullscreen
+                    source.connect(gain);
+                    gain.connect(ctx.destination);
+
+                    this.remoteScreenAudioSource = source;
+                    this.remoteScreenAudioGain = gain;
+                    store.screenShareAudioSources.set(this.pcId, source);
+                    store.screenShareGainNodes.set(this.pcId, gain);
+                } catch (e) {
+                    console.warn(`Failed to setup screen share audio [${this.pcId}]:`, e);
+                }
+                return;
+            }
+
+            // Voice audio: replace previous Web Audio nodes cleanly to avoid leaks
+            if (this.remoteAudioGain) {
+                try { this.remoteAudioGain.disconnect(); } catch { }
+                this.remoteAudioGain = null;
+            }
+            if (this.remoteAudioSource) {
+                try { this.remoteAudioSource.disconnect(); } catch { }
+                this.remoteAudioSource = null;
+            }
+
+            let audio = this.remoteAudioEl || document.getElementById(`audio-${this.pcId}`);
+            if (!audio) {
+                audio = document.createElement('audio');
+                audio.id = `audio-${this.pcId}`;
+                audio.autoplay = true;
+                document.body.appendChild(audio);
+            }
+            this.remoteAudioEl = audio;
+            audio.srcObject = stream;
+            audio.muted = true; // Output is routed through Web Audio GainNode
+
+            audio.play().catch(() => {
+                const resumeOnGesture = () => {
+                    audio.play().catch(() => { });
+                    document.removeEventListener('click', resumeOnGesture);
+                    document.removeEventListener('keydown', resumeOnGesture);
+                };
+                document.addEventListener('click', resumeOnGesture);
+                document.addEventListener('keydown', resumeOnGesture);
+            });
+
+            try {
+                const ctx = await getAudioCtx();
+                if (this.closed) return;
+                const source = ctx.createMediaStreamSource(stream);
+                const gain = ctx.createGain();
+                source.connect(gain);
+                gain.connect(ctx.destination);
+
+                this.remoteAudioSource = source;
+                this.remoteAudioGain = gain;
+                store.audioSources.set(this.pcId, source);
+                store.gainNodes.set(this.pcId, gain);
+                this.applyAudioGain();
+                updateCallUI();
+            } catch (e) {
+                console.warn(`Failed to setup voice audio [${this.pcId}]:`, e);
+            }
+        }
+    }
+
+    applyAudioGain() {
+        if (!this.remoteAudioGain) return;
+        if (store.isDeafened) {
+            this.remoteAudioGain.gain.value = 0;
+        } else {
+            const vol = store.userVolumes[this.userId] !== undefined ? store.userVolumes[this.userId] : 1.0;
+            this.remoteAudioGain.gain.value = sliderToGain(vol);
+        }
+    }
+
+    setCameraStream(stream) {
+        if (this.closed || !this.pc) return;
+        if (this.senders.camera) {
+            try { this.pc.removeTrack(this.senders.camera); } catch { }
+            this.senders.camera = null;
+        }
+        if (stream) {
+            const track = stream.getVideoTracks()[0];
+            if (track) {
+                this.senders.camera = this.pc.addTrack(track, stream);
+                configureVideoSender(this.senders.camera, this.pc, 'camera');
+            }
+        }
+    }
+
+    setScreenStream(stream) {
+        if (this.closed || !this.pc) return;
+        if (this.senders.screenVideo) {
+            try { this.pc.removeTrack(this.senders.screenVideo); } catch { }
+            this.senders.screenVideo = null;
+        }
+        if (this.senders.screenAudio) {
+            try { this.pc.removeTrack(this.senders.screenAudio); } catch { }
+            this.senders.screenAudio = null;
+        }
+        if (stream) {
+            const videoTrack = stream.getVideoTracks()[0];
+            if (videoTrack) {
+                this.senders.screenVideo = this.pc.addTrack(videoTrack, stream);
+                configureVideoSender(this.senders.screenVideo, this.pc, 'screen');
+            }
+            const audioTrack = stream.getAudioTracks()[0];
+            if (audioTrack) {
+                this.senders.screenAudio = this.pc.addTrack(audioTrack, stream);
+                configureAudioSender(this.senders.screenAudio, this.pc);
+            }
+        }
+    }
+
+    close() {
+        if (this.closed) return;
+        this.closed = true;
+        this.teardownPcOnly();
+    }
+}
+
+async function ensurePeerSession(userId, sessionId) {
+    if (!store.inCall || !store.sessionId) return null;
+    if (userId === store.user?.id) return null;
+
+    const pcId = endpointId(userId, sessionId);
+    const existing = peerSessions.get(pcId);
+    if (existing && !existing.closed) return existing;
+
+    const iceServers = await loadIceServers();
+    if (!store.inCall || !isPeerDesired(pcId)) return null;
+
+    const recheck = peerSessions.get(pcId);
+    if (recheck && !recheck.closed) return recheck;
+
+    const session = new PeerSession(userId, sessionId, iceServers);
+    peerSessions.set(pcId, session);
+    updateCallUI();
+    return session;
+}
+
+export function handlePeerJoined(userId, sessionId) {
+    if (!store.inCall || !store.callChannelId) return;
+    ensurePeerSession(userId, sessionId);
+}
+
+export function handlePeerLeft(userId, sessionId) {
+    const pcId = endpointId(userId, sessionId);
+    const session = peerSessions.get(pcId);
+    if (session) {
+        session.close();
+        peerSessions.delete(pcId);
+        updateCallUI();
+        updateVideoGrid();
+    }
+}
+
+/**
+ * Called when the WebSocket reconnects with a new session_id while still in a call.
+ * Tears down stale peer connections so they rebuild cleanly against the new session_id.
+ */
+export function handleCallSessionReset() {
+    for (const session of peerSessions.values()) {
+        session.close();
+    }
+    peerSessions.clear();
+    store.pcs.clear();
+    store.remoteVideoStreams.clear();
+    updateCallUI();
+    updateVideoGrid();
+}
+
+export function reconcileCallPeers(channelId = store.callChannelId) {
+    if (!store.inCall || !channelId || !store.sessionId) return;
+
+    const callUsers = store.voiceUsers.get(channelId) || new Set();
+    const desiredPeerIds = new Set(
+        Array.from(callUsers).filter(cid => !cid.startsWith(`${store.user?.id}:`))
+    );
+
+    for (const [pcId, session] of Array.from(peerSessions.entries())) {
+        if (!desiredPeerIds.has(pcId)) {
+            session.close();
+            peerSessions.delete(pcId);
+        }
+    }
+
+    desiredPeerIds.forEach(pcId => {
+        if (!peerSessions.has(pcId)) {
+            const [userId, sessionId] = pcId.split(':');
+            ensurePeerSession(userId, sessionId);
+        }
+    });
+
+    updateCallUI();
+    updateVideoGrid();
+}
+
+export async function handleSignal(userId, sessionId, data) {
+    if (!store.inCall || !store.sessionId) return;
+    if (userId === store.user?.id) return;
+
+    const pcId = endpointId(userId, sessionId);
+    let session = peerSessions.get(pcId);
+    if (!session || session.closed) {
+        // Ensure roster knows this peer if a signal arrived just ahead of voice_joined
+        if (store.callChannelId) {
+            if (!store.voiceUsers.has(store.callChannelId)) {
+                store.voiceUsers.set(store.callChannelId, new Set());
+            }
+            store.voiceUsers.get(store.callChannelId).add(pcId);
+        }
+        session = await ensurePeerSession(userId, sessionId);
+    }
+    if (session && !session.closed) {
+        await session.handleSignal(data);
+    }
 }
 
 /**
@@ -182,32 +1037,37 @@ export function updateCallUI() {
         const callUsersComposite = store.voiceUsers.get(store.callChannelId) || new Set();
         const callUsersSet = new Set();
         callUsersComposite.forEach(cid => callUsersSet.add(cid.split(':')[0]));
+        if (store.user?.id) callUsersSet.add(store.user.id);
 
         const currentUids = Array.from(callUsersSet);
         participantsDiv.querySelectorAll('.call-participant-row').forEach(row => {
             const uid = row.dataset.uid;
             if (!currentUids.includes(uid)) {
-                const userStillIn = Array.from(callUsersComposite).some(cid => cid.startsWith(uid + ':'));
-                if (!userStillIn) {
-                    if (store.volumeMonitors.has(uid)) {
-                        store.volumeMonitors.get(uid).stop();
-                        store.volumeMonitors.delete(uid);
-                    }
-                    const singleton = $('#voiceVolumeControl');
-                    if (singleton && row.contains(singleton)) {
-                        singleton.classList.remove('visible');
-                        singleton.style.display = 'none';
-                        document.body.appendChild(singleton);
-                    }
-                    row.remove();
+                speakingMonitor.detach(uid);
+                const singleton = $('#voiceVolumeControl');
+                if (singleton && row.contains(singleton)) {
+                    singleton.classList.remove('visible');
+                    singleton.style.display = 'none';
+                    document.body.appendChild(singleton);
                 }
+                row.remove();
             }
         });
 
         currentUids.forEach(uid => {
+            let isConnected = uid === store.user?.id;
+            if (!isConnected) {
+                for (const session of peerSessions.values()) {
+                    if (session.userId === uid && session.isConnected()) {
+                        isConnected = true;
+                        break;
+                    }
+                }
+            }
+
             let row = participantsDiv.querySelector(`.call-participant-row[data-uid="${uid}"]`);
+            const u = store.users.get(uid);
             if (!row) {
-                const u = store.users.get(uid);
                 row = el('div', { class: 'call-participant-row', 'data-uid': uid });
 
                 const info = el('div', { class: 'call-participant-info' });
@@ -216,22 +1076,13 @@ export function updateCallUI() {
                     avatar.appendChild(el('img', { src: buildAvatarUrl(u.avatar_file_id) }));
                 }
                 info.appendChild(avatar);
-                let isConnected = uid === store.user.id;
-                if (!isConnected) {
-                    for (const [pcid, pc] of store.pcs) {
-                        if (pcid.startsWith(uid + ':') && pc.connectionState === 'connected') {
-                            isConnected = true;
-                            break;
-                        }
-                    }
-                }
+
                 const usernameEl = el('div', { class: 'username' }, u?.username || uid);
                 usernameEl.style.fontStyle = isConnected ? 'normal' : 'italic';
                 info.appendChild(usernameEl);
-
                 row.appendChild(info);
 
-                if (uid !== store.user.id) {
+                if (uid !== store.user?.id) {
                     avatar.style.cursor = 'pointer';
                     avatar.onclick = () => {
                         const singleton = $('#voiceVolumeControl');
@@ -263,12 +1114,9 @@ export function updateCallUI() {
                             store.userVolumes[uid] = val;
                             localStorage.setItem('stuffchat.user_volumes', JSON.stringify(store.userVolumes));
 
-                            for (const [pcid, pc] of store.pcs) {
-                                if (pcid.startsWith(uid + ':')) {
-                                    const gainNode = store.gainNodes.get(pcid);
-                                    if (gainNode) {
-                                        gainNode.gain.value = sliderToGain(val);
-                                    }
+                            for (const session of peerSessions.values()) {
+                                if (session.userId === uid) {
+                                    session.applyAudioGain();
                                 }
                             }
                         };
@@ -280,8 +1128,6 @@ export function updateCallUI() {
 
                 participantsDiv.appendChild(row);
             } else {
-                // Update existing row info if user data changed
-                const u = store.users.get(uid);
                 const avatar = row.querySelector('.avatar');
                 const usernameEl = row.querySelector('.username');
 
@@ -297,15 +1143,6 @@ export function updateCallUI() {
                     }
                 }
                 if (usernameEl) {
-                    let isConnected = uid === store.user.id;
-                    if (!isConnected) {
-                        for (const [pcid, pc] of store.pcs) {
-                            if (pcid.startsWith(uid + ':') && pc.connectionState === 'connected') {
-                                isConnected = true;
-                                break;
-                            }
-                        }
-                    }
                     if (u && usernameEl.textContent !== u.username) {
                         usernameEl.textContent = u.username;
                     }
@@ -314,31 +1151,13 @@ export function updateCallUI() {
             }
 
             const avatar = row.querySelector('.avatar');
-            if (uid === store.user.id && store.localStream) {
-                if (!store.volumeMonitors.has(uid)) {
-                    VolumeMonitor.create(store.localStream, avatar).then(monitor => {
-                        // Guard: only store if nobody else created one in the meantime
-                        if (!store.volumeMonitors.has(uid)) {
-                            store.volumeMonitors.set(uid, monitor);
-                        } else {
-                            monitor.stop();
-                        }
-                    });
-                }
+            if (uid === store.user?.id && store.localStream) {
+                speakingMonitor.attach(uid, store.localStream, avatar);
             } else {
-                for (const [pcid, pc] of store.pcs) {
-                    if (pcid.startsWith(uid + ':')) {
-                        const audio = document.getElementById(`audio-${pcid}`);
-                        if (audio && audio.srcObject && !store.volumeMonitors.has(uid)) {
-                            VolumeMonitor.create(audio.srcObject, avatar).then(monitor => {
-                                if (!store.volumeMonitors.has(uid)) {
-                                    store.volumeMonitors.set(uid, monitor);
-                                } else {
-                                    monitor.stop();
-                                }
-                            });
-                            break;
-                        }
+                for (const session of peerSessions.values()) {
+                    if (session.userId === uid && session.remoteAudioEl?.srcObject) {
+                        speakingMonitor.attach(uid, session.remoteAudioEl.srcObject, avatar);
+                        break;
                     }
                 }
             }
@@ -346,17 +1165,20 @@ export function updateCallUI() {
 
         updateMuteButton();
         updateDeafenButton();
+        updateCameraButton();
+        updateScreenShareButton();
         const iconsDiv = $('#voiceCallParticipantsIcons');
         if (iconsDiv) iconsDiv.innerHTML = '';
     } else {
         callUI.style.display = 'none';
-        store.volumeMonitors.forEach(v => v.stop());
-        store.volumeMonitors.clear();
+        speakingMonitor.clear();
 
         if (isVoice) {
             btnStart.style.display = 'block';
             btnStart.style.marginLeft = '6px';
-            btnStart.innerHTML = voiceUsersHere.size > 0 ? '<i class="bi bi-telephone-fill"></i>' : '<i class="bi bi-telephone"></i>';
+            btnStart.innerHTML = voiceUsersHere.size > 0
+                ? '<i class="bi bi-telephone-fill"></i>'
+                : '<i class="bi bi-telephone"></i>';
             btnStart.className = voiceUsersHere.size > 0 ? 'iconbtn own' : 'iconbtn';
 
             const iconsDiv = $('#voiceCallParticipantsIcons');
@@ -385,491 +1207,6 @@ export function updateCallUI() {
     }
 }
 
-/**
- * Sends a WebRTC signaling message to a specific user session via WebSocket.
- */
-function sendSignal(toUserId, toSessionId, data) {
-    if (store.ws && store.ws.readyState === 1) {
-        store.ws.send(JSON.stringify({
-            type: 'webrtc_signal',
-            channel_id: store.callChannelId,
-            to_user_id: toUserId,
-            to_session_id: toSessionId,
-            from_session_id: store.sessionId,
-            data
-        }));
-    }
-}
-
-/**
- * Modifies the SDP to prefer Opus and set specific bitrate/channels.
- */
-function mangleSdp(sdp) {
-    const lines = sdp.split('\n');
-    let opusPt = null;
-    for (let l of lines) {
-        if (l.startsWith('a=rtpmap:') && l.includes('opus/48000/2')) {
-            opusPt = l.split(':')[1].split(' ')[0];
-            break;
-        }
-    }
-    if (opusPt) {
-        const fmtpLine = `a=fmtp:${opusPt} maxaveragebitrate=128000;stereo=0;useinbandfec=1;usedtx=1`;
-        let found = false;
-        for (let i = 0; i < lines.length; i++) {
-            if (lines[i].startsWith(`a=fmtp:${opusPt}`)) {
-                lines[i] = lines[i].trim() + ';maxaveragebitrate=128000;usedtx=1';
-                found = true;
-                break;
-            }
-        }
-        if (!found) {
-            for (let i = 0; i < lines.length; i++) {
-                if (lines[i].startsWith(`a=rtpmap:${opusPt}`)) {
-                    lines.splice(i + 1, 0, fmtpLine);
-                    break;
-                }
-            }
-        }
-    }
-    return lines.join('\n');
-}
-
-/**
- * Modifies the SDP for video tracks to set a high start bitrate and minimum floor.
- */
-function mangleSdpVideo(sdp) {
-    sdp = sdp.replace(/a=mid:video\r\n/g, 'a=mid:video\r\nb=AS:8000\r\n');
-    sdp = sdp.replace(/(a=fmtp:\d+.+)/g, '$1;x-google-min-bitrate=3000;x-google-start-bitrate=6000');
-    return sdp;
-}
-
-async function negotiatePeer(pcId, targetUserId, targetSessionId, options = {}) {
-    const peerConnection = store.pcs.get(pcId);
-    if (!peerConnection || peerConnection.connectionState === 'closed') return;
-
-    const state = getNegotiationState(pcId);
-    state.needsNegotiation = true;
-    state.needsIceRestart = state.needsIceRestart || !!options.iceRestart;
-
-    if (state.negotiating) return;
-    state.negotiating = true;
-
-    try {
-        while (state.needsNegotiation) {
-            state.needsNegotiation = false;
-
-            if (!isPeerStillDesired(pcId)) return;
-
-            // On first setup, only the deterministic offerer sends an offer.
-            // The answerer still creates a peer connection and attaches tracks,
-            // so its media is included when it answers the offer.
-            if (!state.initialOfferer && !peerConnection.remoteDescription) {
-                return;
-            }
-
-            if (peerConnection.signalingState !== 'stable') {
-                state.needsNegotiation = true;
-                setTimeout(() => {
-                    const currentPc = store.pcs.get(pcId);
-                    if (currentPc && currentPc.signalingState === 'stable') {
-                        negotiatePeer(pcId, targetUserId, targetSessionId);
-                    }
-                }, 0);
-                return;
-            }
-
-            if (state.needsIceRestart) {
-                peerConnection.restartIce();
-                state.needsIceRestart = false;
-            }
-
-            state.makingOffer = true;
-            await peerConnection.setLocalDescription();
-            let sdp = peerConnection.localDescription.sdp;
-            sdp = mangleSdp(sdp);
-            sdp = mangleSdpVideo(sdp);
-            sendSignal(targetUserId, targetSessionId, {
-                sdp: { ...peerConnection.localDescription.toJSON(), sdp }
-            });
-            state.makingOffer = false;
-        }
-    } catch (e) {
-        console.error(`Negotiation error [${pcId}]:`, e);
-    } finally {
-        state.makingOffer = false;
-        state.negotiating = false;
-        if (state.needsNegotiation && peerConnection.signalingState === 'stable') {
-            queueMicrotask(() => negotiatePeer(pcId, targetUserId, targetSessionId));
-        }
-    }
-}
-
-function clearPeerRecovery(pcId) {
-    const state = negotiationState.get(pcId);
-    if (!state) return;
-    if (state.recoveryTimer) {
-        clearTimeout(state.recoveryTimer);
-        state.recoveryTimer = null;
-    }
-    if (state.connectTimer) {
-        clearTimeout(state.connectTimer);
-        state.connectTimer = null;
-    }
-}
-
-function schedulePeerRecovery(pcId, targetUserId, targetSessionId, reason, delay = 0) {
-    const peerConnection = store.pcs.get(pcId);
-    if (!peerConnection || peerConnection.connectionState === 'closed') return;
-
-    const state = getNegotiationState(pcId);
-    if (state.recoveryTimer) return;
-
-    state.recoveryTimer = setTimeout(() => {
-        state.recoveryTimer = null;
-        const currentPc = store.pcs.get(pcId);
-        if (!currentPc || currentPc.connectionState === 'closed' || currentPc.connectionState === 'connected') return;
-        if (!isPeerStillDesired(pcId)) return;
-
-        if (state.initialOfferer) {
-            console.log(`[${pcId}] Starting ICE restart (${reason})`);
-            negotiatePeer(pcId, targetUserId, targetSessionId, { iceRestart: true });
-        } else {
-            console.log(`[${pcId}] Requesting remote ICE restart (${reason})`);
-            sendSignal(targetUserId, targetSessionId, { restart_requested: true });
-        }
-
-        schedulePeerRecovery(pcId, targetUserId, targetSessionId, 'recovery_retry', PEER_RECOVERY_RETRY_MS);
-    }, delay);
-}
-
-/**
- * Creates and configures a new RTCPeerConnection for a target user.
- */
-export async function createPeerConnection(targetUserId, targetSessionId, initiator) {
-    const pcId = `${targetUserId}:${targetSessionId}`;
-    const existing = store.pcs.get(pcId);
-    if (existing && existing.connectionState !== 'closed') return existing;
-    if (existing) cleanupPeerConnection(pcId);
-
-    const peerConnection = new RTCPeerConnection({
-        iceServers: [{ urls: 'stun:stun.l.google.com:19302' }]
-    });
-    store.pcs.set(pcId, peerConnection);
-
-    const state = getNegotiationState(pcId);
-    state.initialOfferer = initiator ?? isLocalInitialOfferer(targetUserId, targetSessionId);
-    state.polite = !state.initialOfferer;
-
-    peerConnection.onicecandidate = (event) => {
-        if (event.candidate) {
-            sendSignal(targetUserId, targetSessionId, { candidate: event.candidate });
-        }
-    };
-
-    peerConnection.onnegotiationneeded = () => {
-        negotiatePeer(pcId, targetUserId, targetSessionId);
-    };
-
-    peerConnection.onconnectionstatechange = () => {
-        console.log(`Connection State [${pcId}]: ${peerConnection.connectionState}`);
-        updateCallUI();
-        if (peerConnection.connectionState === 'connected') {
-            updateVideoGrid();
-            clearPeerRecovery(pcId);
-        }
-        if (peerConnection.connectionState === 'failed') {
-            console.warn(`[${pcId}] Connection failed, scheduling ICE recovery`);
-            schedulePeerRecovery(pcId, targetUserId, targetSessionId, 'failed');
-        }
-        if (peerConnection.connectionState === 'disconnected') {
-            schedulePeerRecovery(pcId, targetUserId, targetSessionId, 'disconnected', PEER_RECOVERY_RETRY_MS);
-        }
-        if (peerConnection.connectionState === 'closed') {
-            cleanupPeerConnection(pcId);
-        }
-    };
-
-    peerConnection.onicecandidateerror = (event) => {
-        if (event.errorCode !== 701) {
-            console.warn(`ICE candidate error [${pcId}]: code=${event.errorCode} text=${event.errorText} url=${event.url}`);
-        }
-    };
-
-    peerConnection.ontrack = async (event) => {
-        const track = event.track;
-        const stream = event.streams[0];
-
-        if (track.kind === 'video') {
-            store.remoteVideoStreams.set(pcId, stream);
-            updateVideoGrid();
-
-            const cleanupVideo = () => {
-                store.remoteVideoStreams.delete(pcId);
-                if (store.screenShareGainNodes.has(pcId)) {
-                    store.screenShareGainNodes.get(pcId).disconnect();
-                    store.screenShareGainNodes.delete(pcId);
-                }
-                if (store.screenShareAudioSources.has(pcId)) {
-                    store.screenShareAudioSources.get(pcId).disconnect();
-                    store.screenShareAudioSources.delete(pcId);
-                }
-                updateVideoGrid();
-            };
-
-            track.onended = cleanupVideo;
-            track.onmute = cleanupVideo;
-            stream.onremovetrack = (e) => {
-                if (e.track === track) {
-                    cleanupVideo();
-                }
-            };
-        } else if (track.kind === 'audio') {
-            const isScreenShareAudio = stream.getVideoTracks().length > 0;
-
-            if (isScreenShareAudio) {
-                const ctx = await getAudioCtx();
-                const source = ctx.createMediaStreamSource(stream);
-                const gainNode = ctx.createGain();
-                source.connect(gainNode);
-                gainNode.connect(ctx.destination);
-                gainNode.gain.value = 0;
-
-                store.screenShareAudioSources.set(pcId, source);
-                store.screenShareGainNodes.set(pcId, gainNode);
-                return;
-            }
-
-            let audio = document.getElementById(`audio-${pcId}`);
-            if (!audio) {
-                audio = document.createElement('audio');
-                audio.id = `audio-${pcId}`;
-                audio.autoplay = true;
-                document.body.appendChild(audio);
-            }
-            audio.srcObject = stream;
-            audio.muted = true;
-
-            // Explicitly start playback so the MediaStream is active for the
-            // Web Audio API source node.  Browsers may block autoplay even on
-            // muted elements when there is no recent user gesture.
-            audio.play().catch(e => {
-                console.warn(`Autoplay blocked for audio-${pcId}, waiting for user gesture:`, e);
-                const resumeOnGesture = () => {
-                    audio.play().catch(() => { });
-                    document.removeEventListener('click', resumeOnGesture);
-                    document.removeEventListener('keydown', resumeOnGesture);
-                };
-                document.addEventListener('click', resumeOnGesture);
-                document.addEventListener('keydown', resumeOnGesture);
-            });
-
-            const ctx = await getAudioCtx();
-            const source = ctx.createMediaStreamSource(stream);
-            const gainNode = ctx.createGain();
-            source.connect(gainNode);
-            gainNode.connect(ctx.destination);
-
-            store.audioSources.set(pcId, source);
-            store.gainNodes.set(pcId, gainNode);
-
-            if (store.isDeafened) {
-                gainNode.gain.value = 0;
-            } else {
-                const initialVol = store.userVolumes[targetUserId];
-                if (initialVol !== undefined) {
-                    gainNode.gain.value = sliderToGain(initialVol);
-                }
-            }
-            updateCallUI();
-        }
-    };
-
-    if (store.localStream) {
-        store.localStream.getTracks().forEach(track => peerConnection.addTrack(track, store.localStream));
-    }
-
-    if (store.localVideoStream) {
-        store.localVideoStream.getTracks().forEach(track => {
-            const sender = peerConnection.addTrack(track, store.localVideoStream);
-            configureVideoSender(sender, peerConnection);
-        });
-    }
-
-    updateVideoGrid();
-
-    if (state.initialOfferer) {
-        queueMicrotask(() => negotiatePeer(pcId, targetUserId, targetSessionId));
-    }
-
-    state.connectTimer = setTimeout(() => {
-        if (peerConnection.connectionState !== 'connected' && peerConnection.connectionState !== 'closed' && isPeerStillDesired(pcId)) {
-            console.warn(`[${pcId}] Connection still not established after ${PEER_CONNECT_TIMEOUT_MS}ms, requesting ICE recovery`);
-            schedulePeerRecovery(pcId, targetUserId, targetSessionId, 'connect_timeout');
-        }
-    }, PEER_CONNECT_TIMEOUT_MS);
-
-    return peerConnection;
-}
-
-/**
- * Reconciles peer connections with the current room state for the active call.
- */
-export function reconcileCallPeers(channelId = store.callChannelId) {
-    if (!store.inCall || !channelId) return;
-
-    const callUsers = store.voiceUsers.get(channelId) || new Set();
-    const desiredPeerIds = new Set(
-        Array.from(callUsers)
-            .filter(cid => !cid.startsWith(store.user.id + ':'))
-    );
-
-    for (const [pcId, pc] of store.pcs) {
-        if (!desiredPeerIds.has(pcId)) {
-            pc.close();
-            cleanupPeerConnection(pcId);
-        }
-    }
-
-    desiredPeerIds.forEach(pcId => {
-        if (store.pcs.has(pcId)) return;
-
-        const [userId, sessionId] = pcId.split(':');
-        createPeerConnection(userId, sessionId);
-    });
-}
-
-/**
- * Closes and cleans up a peer connection and its associated resources.
- */
-export function cleanupPeerConnection(pcId) {
-    const peerConnection = store.pcs.get(pcId);
-    if (peerConnection && peerConnection.connectionState !== 'closed') {
-        peerConnection.close();
-    }
-    const audio = document.getElementById(`audio-${pcId}`);
-    if (audio) {
-        audio.remove();
-    }
-    if (store.gainNodes.has(pcId)) {
-        store.gainNodes.get(pcId).disconnect();
-        store.gainNodes.delete(pcId);
-    }
-    if (store.audioSources.has(pcId)) {
-        store.audioSources.get(pcId).disconnect();
-        store.audioSources.delete(pcId);
-    }
-    if (store.screenShareGainNodes.has(pcId)) {
-        store.screenShareGainNodes.get(pcId).disconnect();
-        store.screenShareGainNodes.delete(pcId);
-    }
-    if (store.screenShareAudioSources.has(pcId)) {
-        store.screenShareAudioSources.get(pcId).disconnect();
-        store.screenShareAudioSources.delete(pcId);
-    }
-    store.remoteVideoStreams.delete(pcId);
-    store.pcs.delete(pcId);
-    cleanupNegotiationState(pcId);
-    updateCallUI();
-    updateVideoGrid();
-}
-
-/**
- * Handles incoming signaling messages (offers, answers, ICE candidates).
- */
-export async function handleSignal(userId, sessionId, data) {
-    const pcId = `${userId}:${sessionId}`;
-    let peerConnection = store.pcs.get(pcId);
-    if (!peerConnection) {
-        peerConnection = await createPeerConnection(userId, sessionId, false);
-    }
-
-    const state = getNegotiationState(pcId);
-
-    try {
-        if (data.restart_requested) {
-            if (state.initialOfferer) {
-                negotiatePeer(pcId, userId, sessionId, { iceRestart: true });
-            }
-        } else if (data.sdp) {
-            const description = new RTCSessionDescription(data.sdp);
-            const readyForOffer =
-                !state.makingOffer &&
-                (peerConnection.signalingState === 'stable' || state.isSettingRemoteAnswerPending);
-            const offerCollision = description.type === 'offer' && !readyForOffer;
-
-            state.ignoreOffer = !state.polite && offerCollision;
-            if (state.ignoreOffer) {
-                console.log(`[${pcId}] Ignoring colliding offer (we are impolite)`);
-                state.pendingCandidates = [];
-                return;
-            }
-
-            if (offerCollision) {
-                console.log(`[${pcId}] Accepting remote offer via implicit rollback (we are polite)`);
-            }
-
-            try {
-                state.isSettingRemoteAnswerPending = description.type === 'answer';
-                await peerConnection.setRemoteDescription(description);
-                if (description.type === 'answer') {
-                    state.ignoreOffer = false;
-                }
-            } finally {
-                state.isSettingRemoteAnswerPending = false;
-            }
-
-            if (state.pendingCandidates.length > 0) {
-                for (const candidate of state.pendingCandidates) {
-                    try {
-                        await peerConnection.addIceCandidate(candidate);
-                    } catch (e) {
-                        if (!e.message?.includes('Unknown ufrag')) {
-                            console.warn(`Failed to add queued candidate [${pcId}]:`, e);
-                        }
-                    }
-                }
-                state.pendingCandidates = [];
-            }
-
-            if (description.type === 'offer') {
-                await peerConnection.setLocalDescription();
-                let sdp = peerConnection.localDescription.sdp;
-                sdp = mangleSdp(sdp);
-                sdp = mangleSdpVideo(sdp);
-                sendSignal(userId, sessionId, { sdp: { ...peerConnection.localDescription.toJSON(), sdp } });
-            }
-
-            if (state.needsNegotiation && peerConnection.signalingState === 'stable') {
-                queueMicrotask(() => negotiatePeer(pcId, userId, sessionId));
-            }
-
-            updateVideoGrid();
-        } else if (data.candidate) {
-            if (state.ignoreOffer) return;
-
-            if (!peerConnection.remoteDescription || !peerConnection.remoteDescription.type) {
-                state.pendingCandidates.push(new RTCIceCandidate(data.candidate));
-            } else {
-                try {
-                    await peerConnection.addIceCandidate(new RTCIceCandidate(data.candidate));
-                } catch (e) {
-                    if (!e.message?.includes('Unknown ufrag')) {
-                        console.warn(`Failed to add ICE candidate [${pcId}]:`, e);
-                    }
-                }
-            }
-        }
-    } catch (e) {
-        if (e.name !== 'InvalidStateError') {
-            console.error(`Signal error [${pcId}]:`, e);
-        }
-    }
-}
-
-/**
- * Toggles the local user's microphone mute state.
- */
 export function toggleMute() {
     store.isMuted = !store.isMuted;
     if (store.localStream) {
@@ -880,26 +1217,14 @@ export function toggleMute() {
     updateMuteButton();
 }
 
-/**
- * Toggles the local user's deafen state, muting or unmuting all remote users.
- */
 export function toggleDeafen() {
     store.isDeafened = !store.isDeafened;
-    store.gainNodes.forEach((gainNode, pcId) => {
-        if (store.isDeafened) {
-            gainNode.gain.value = 0;
-        } else {
-            const [uid] = pcId.split(':');
-            gainNode.gain.value = sliderToGain(store.userVolumes[uid] !== undefined ? store.userVolumes[uid] : 1.0);
-        }
-    });
-
+    for (const session of peerSessions.values()) {
+        session.applyAudioGain();
+    }
     updateDeafenButton();
 }
 
-/**
- * Updates the visual state of the mute button.
- */
 function updateMuteButton() {
     const btn = $('#btnMute');
     if (!btn) return;
@@ -914,9 +1239,6 @@ function updateMuteButton() {
     }
 }
 
-/**
- * Updates the visual state of the deafen button.
- */
 function updateDeafenButton() {
     const btn = $('#btnDeafen');
     if (!btn) return;
@@ -931,11 +1253,41 @@ function updateDeafenButton() {
     }
 }
 
-/**
- * Initiates joining a voice call, acquiring media and signaling other users.
- */
+function updateCameraButton() {
+    const btn = $('#btnCamera');
+    if (!btn) return;
+    if (store.cameraEnabled) {
+        btn.classList.add('active');
+        btn.title = 'Turn Off Camera';
+        btn.innerHTML = '<i class="bi bi-camera-video-fill"></i>';
+    } else {
+        btn.classList.remove('active');
+        btn.title = 'Turn On Camera';
+        btn.innerHTML = '<i class="bi bi-camera-video"></i>';
+    }
+}
+
+function updateScreenShareButton() {
+    const btn = $('#btnScreenShare');
+    if (!btn) return;
+    if (store.screenSharing) {
+        btn.classList.add('active');
+        btn.title = 'Stop Sharing';
+        btn.innerHTML = '<i class="bi bi-display-fill"></i>';
+    } else {
+        btn.classList.remove('active');
+        btn.title = 'Share Screen';
+        btn.innerHTML = '<i class="bi bi-display"></i>';
+    }
+}
+
 export async function startCall() {
     if (store.inCall) return;
+    if (!store.ws || store.ws.readyState !== WebSocket.OPEN) {
+        alert('Not connected to server yet. Please wait a moment and try again.');
+        return;
+    }
+
     let stream;
     try {
         stream = await navigator.mediaDevices.getUserMedia({
@@ -947,45 +1299,37 @@ export async function startCall() {
             video: false
         });
     } catch (e) {
-        console.error('Failed to get media', e);
+        console.error('Failed to get microphone media:', e);
         alert('Could not access microphone: ' + e.message);
         return;
     }
 
     store.localStream = stream;
     if (store.isMuted) {
-        stream.getAudioTracks().forEach(t => t.enabled = false);
+        stream.getAudioTracks().forEach(t => { t.enabled = false; });
     }
     store.callChannelId = store.currentChannelId;
     store.inCall = true;
 
-    // Ensure AudioContext is warm and running before any peer connections
-    // are created.  getUserMedia above provides the user-activation that
-    // browsers require, so this resume will always succeed.
     await getAudioCtx();
+    await loadIceServers();
 
     updateCallUI();
     activities.beginJoin(store.callChannelId);
+    // Server replies with authoritative room_state which triggers reconcileCallPeers()
     store.ws.send(JSON.stringify({ type: 'join_call', channel_id: store.callChannelId }));
-
-    const existingUsers = store.voiceUsers.get(store.callChannelId) || new Set();
-    existingUsers.forEach(cid => {
-        const [uid, sid] = cid.split(':');
-        if (uid !== store.user.id) {
-            createPeerConnection(uid, sid);
-        }
-    });
 }
 
-/**
- * Leaves the current voice call, cleaning up all peer connections and media.
- */
 export function leaveCall() {
     if (!store.inCall) return;
+    const channelId = store.callChannelId;
     store.inCall = false;
     activities.reset();
     playNotificationSound('leave');
 
+    if (store.cameraEnabled) {
+        stopCamera();
+    }
     if (store.screenSharing) {
         stopScreenShare();
     }
@@ -995,18 +1339,18 @@ export function leaveCall() {
         store.localStream = null;
     }
 
-    store.pcs.forEach((pc, pcid) => {
-        pc.close();
-        cleanupPeerConnection(pcid);
-    });
+    for (const session of peerSessions.values()) {
+        session.close();
+    }
+    peerSessions.clear();
     store.pcs.clear();
     store.remoteVideoStreams.clear();
-    negotiationState.clear();
+    speakingMonitor.clear();
 
-    if (store.ws && store.ws.readyState === 1) {
-        store.ws.send(JSON.stringify({ type: 'leave_call', channel_id: store.callChannelId }));
-        if (store.callChannelId !== store.currentChannelId) {
-            store.ws.send(JSON.stringify({ type: 'leave', channel_id: store.callChannelId }));
+    if (store.ws && store.ws.readyState === WebSocket.OPEN && channelId) {
+        store.ws.send(JSON.stringify({ type: 'leave_call', channel_id: channelId }));
+        if (channelId !== store.currentChannelId) {
+            store.ws.send(JSON.stringify({ type: 'leave', channel_id: channelId }));
         }
     }
 
@@ -1016,55 +1360,73 @@ export function leaveCall() {
     updateVideoGrid();
 }
 
-/**
- * Configures the video sender for high-quality screen share.
- * Respects codec preferences from store (VP9, AV1) over default H264.
- */
-async function configureVideoSender(sender, pc) {
-    const transceiver = pc.getTransceivers().find(t => t.sender === sender);
-    if (transceiver && transceiver.setCodecPreferences) {
-        const capabilities = RTCRtpSender.getCapabilities('video');
-        if (capabilities) {
-            const codecs = capabilities.codecs.slice();
+export async function startCamera() {
+    if (!store.inCall || store.cameraEnabled) return;
 
-            const order = [];
-            if (store.preferAV1) order.push('video/AV1');
-            if (store.preferVP9) order.push('video/VP9');
-            order.push('video/H264');
-
-            codecs.sort((a, b) => {
-                const aIndex = order.findIndex(c => a.mimeType.includes(c.split('/')[1]));
-                const bIndex = order.findIndex(c => b.mimeType.includes(c.split('/')[1]));
-                return (aIndex === -1 ? 999 : aIndex) - (bIndex === -1 ? 999 : bIndex);
-            });
-            try {
-                transceiver.setCodecPreferences(codecs);
-            } catch (e) {
-                console.warn('Could not set codec preferences:', e);
-            }
-        }
+    let stream;
+    try {
+        stream = await navigator.mediaDevices.getUserMedia({
+            video: {
+                width: { ideal: 1280 },
+                height: { ideal: 720 },
+                frameRate: { ideal: 30 }
+            },
+            audio: false
+        });
+    } catch (e) {
+        console.error('Failed to access camera:', e);
+        alert('Could not access camera: ' + e.message);
+        return;
     }
 
-    try {
-        const params = sender.getParameters();
-        if (!params.encodings || params.encodings.length === 0) {
-            params.encodings = [{}];
-        }
-        params.encodings[0].maxBitrate = 8000000;
-        params.encodings[0].networkPriority = 'high';
-        params.encodings[0].maxFramerate = 60;
-        await sender.setParameters(params);
-    } catch (e) {
-        console.warn('Could not set video bitrate:', e);
+    if (!store.inCall) {
+        stream.getTracks().forEach(t => t.stop());
+        return;
+    }
+
+    store.localCameraStream = stream;
+    store.cameraEnabled = true;
+
+    const videoTrack = stream.getVideoTracks()[0];
+    if (videoTrack) {
+        videoTrack.onended = () => stopCamera();
+    }
+
+    for (const session of peerSessions.values()) {
+        session.setCameraStream(stream);
+    }
+
+    updateCameraButton();
+    updateVideoGrid();
+}
+
+export function stopCamera() {
+    if (!store.cameraEnabled && !store.localCameraStream) return;
+
+    for (const session of peerSessions.values()) {
+        session.setCameraStream(null);
+    }
+
+    if (store.localCameraStream) {
+        store.localCameraStream.getTracks().forEach(t => t.stop());
+        store.localCameraStream = null;
+    }
+    store.cameraEnabled = false;
+
+    updateCameraButton();
+    updateVideoGrid();
+}
+
+export function toggleCamera() {
+    if (store.cameraEnabled) {
+        stopCamera();
+    } else {
+        startCamera();
     }
 }
 
-/**
- * Acquires screen share media and adds it to all active peer connections.
- * In Electron, handles source selection from the main process.
- */
 export async function startScreenShare() {
-    if (store.screenSharing) return;
+    if (!store.inCall || store.screenSharing) return;
 
     if (window.electronAPI?.isElectron) {
         setupElectronSourcePicker();
@@ -1080,7 +1442,12 @@ export async function startScreenShare() {
             audio: true
         });
     } catch (e) {
-        console.error('Failed to get screen share', e);
+        console.error('Failed to get screen share:', e);
+        return;
+    }
+
+    if (!store.inCall) {
+        stream.getTracks().forEach(t => t.stop());
         return;
     }
 
@@ -1091,27 +1458,35 @@ export async function startScreenShare() {
     if (videoTrack && 'contentHint' in videoTrack) {
         videoTrack.contentHint = 'motion';
     }
-    const audioTrack = stream.getAudioTracks()[0];
-    store.pcs.forEach((pc, pcId) => {
-        const videoSender = pc.addTrack(videoTrack, stream);
-        configureVideoSender(videoSender, pc);
-        if (audioTrack) {
-            pc.addTrack(audioTrack, stream);
-        }
-    });
+    if (videoTrack) {
+        videoTrack.onended = () => stopScreenShare();
+    }
 
-    videoTrack.onended = () => {
-        stopScreenShare();
-    };
+    for (const session of peerSessions.values()) {
+        session.setScreenStream(stream);
+    }
 
     updateScreenShareButton();
     updateVideoGrid();
 }
 
-/**
- * Sets up the Electron source picker modal listener.
- * Called before getDisplayMedia to intercept the select-source event from main.
- */
+export function stopScreenShare() {
+    if (!store.screenSharing && !store.localVideoStream) return;
+
+    for (const session of peerSessions.values()) {
+        session.setScreenStream(null);
+    }
+
+    if (store.localVideoStream) {
+        store.localVideoStream.getTracks().forEach(t => t.stop());
+        store.localVideoStream = null;
+    }
+    store.screenSharing = false;
+
+    updateScreenShareButton();
+    updateVideoGrid();
+}
+
 function setupElectronSourcePicker() {
     if (!window.electronAPI?.onSelectSource) return;
 
@@ -1156,123 +1531,51 @@ function setupElectronSourcePicker() {
     });
 }
 
-/**
- * Stops screen sharing and removes the associated tracks from all peer connections.
- */
-export function stopScreenShare() {
-    if (!store.screenSharing) return;
-
-    // Capture tracks BEFORE stopping/nullifying the stream so they can be
-    // matched against peer connection senders for removal.
-    const tracks = store.localVideoStream
-        ? store.localVideoStream.getTracks()
-        : [];
-
-    // Remove tracks from all peer connections first, while references are live.
-    store.pcs.forEach((pc) => {
-        const senders = pc.getSenders();
-        senders.forEach(sender => {
-            if (sender.track && tracks.includes(sender.track)) {
-                pc.removeTrack(sender);
-            }
-        });
-    });
-
-    // Now stop the tracks and clean up.
-    tracks.forEach(t => t.stop());
-    store.localVideoStream = null;
-    store.screenSharing = false;
-
-    updateScreenShareButton();
-    updateVideoGrid();
-}
-
-/**
- * Updates the visual state of the screen share toggle button.
- */
-function updateScreenShareButton() {
-    const btn = $('#btnScreenShare');
-    if (!btn) return;
-
-    if (store.screenSharing) {
-        btn.classList.add('active');
-        btn.title = 'Stop Sharing';
-        btn.innerHTML = '<i class="bi bi-display-fill"></i>';
-    } else {
-        btn.classList.remove('active');
-        btn.title = 'Share Screen';
-        btn.innerHTML = '<i class="bi bi-display"></i>';
-    }
-}
-
-/**
- * Updates the video grid display with local and remote video streams.
- */
 export function updateVideoGrid() {
     const grid = $('#videoGrid');
     if (!grid) return;
 
     grid.innerHTML = '';
 
+    if (store.localCameraStream && store.cameraEnabled) {
+        const tile = createVideoTile('local-camera', null, store.localCameraStream, store.user?.username || 'You');
+        tile.classList.add('local', 'local-camera');
+        grid.appendChild(tile);
+    }
+
     if (store.localVideoStream && store.screenSharing) {
-        const tile = createVideoTile('local', store.localVideoStream, store.user?.username || 'You');
+        const tile = createVideoTile('local-screen', null, store.localVideoStream, store.user?.username || 'You');
         tile.classList.add('local');
         grid.appendChild(tile);
     }
 
-    const staleIds = [];
-    store.remoteVideoStreams.forEach((stream, pcId) => {
-        const videoTracks = stream.getVideoTracks();
-        const isStale = videoTracks.length === 0 || videoTracks.every(t => t.readyState === 'ended');
-        if (isStale) {
-            staleIds.push(pcId);
+    for (const [streamKey, entry] of Array.from(store.remoteVideoStreams.entries())) {
+        if (!entry?.track || entry.track.readyState === 'ended') {
+            store.remoteVideoStreams.delete(streamKey);
+            continue;
         }
-    });
-    staleIds.forEach(pcId => {
-        store.remoteVideoStreams.delete(pcId);
-        if (store.screenShareGainNodes.has(pcId)) {
-            store.screenShareGainNodes.get(pcId).disconnect();
-            store.screenShareGainNodes.delete(pcId);
-        }
-        if (store.screenShareAudioSources.has(pcId)) {
-            store.screenShareAudioSources.get(pcId).disconnect();
-            store.screenShareAudioSources.delete(pcId);
-        }
-    });
-
-    store.remoteVideoStreams.forEach((stream, pcId) => {
-        const [userId] = pcId.split(':');
-        const user = store.users.get(userId);
-        const username = user?.username || userId;
-        const tile = createVideoTile(pcId, stream, username);
+        const user = store.users.get(entry.userId);
+        const username = user?.username || entry.userId;
+        const tile = createVideoTile(streamKey, entry.pcId, entry.stream, username);
         grid.appendChild(tile);
-    });
+    }
 }
 
-/**
- * Creates a video tile element for a stream.
- */
-function createVideoTile(id, stream, username) {
-    const tile = el('div', { class: 'video-tile', 'data-stream-id': id });
+function createVideoTile(streamKey, pcId, stream, username) {
+    const tile = el('div', { class: 'video-tile', 'data-stream-id': streamKey });
     const video = el('video', { autoplay: true, playsinline: true, muted: true });
 
     const videoOnlyStream = new MediaStream(stream.getVideoTracks());
     video.srcObject = videoOnlyStream;
 
     tile.appendChild(video);
-
-    const label = el('div', { class: 'video-label' }, username);
-    tile.appendChild(label);
-
-    tile.onclick = () => toggleVideoFullscreen(id, stream, username);
+    tile.appendChild(el('div', { class: 'video-label' }, username));
+    tile.onclick = () => toggleVideoFullscreen(streamKey, pcId, stream, username);
 
     return tile;
 }
 
-/**
- * Toggles a video stream into or out of fullscreen mode.
- */
-export function toggleVideoFullscreen(id, stream, username) {
+export function toggleVideoFullscreen(streamKey, pcId, stream, username) {
     const overlay = $('#videoFullscreen');
     if (!overlay) return;
 
@@ -1284,9 +1587,9 @@ export function toggleVideoFullscreen(id, stream, username) {
         video.srcObject = videoOnlyStream;
         overlay.appendChild(video);
 
-        const gainNode = store.screenShareGainNodes.get(id);
-        if (id !== 'local' && gainNode) {
-            const [userId] = id.split(':');
+        const gainNode = pcId ? store.screenShareGainNodes.get(pcId) : null;
+        if (pcId && gainNode) {
+            const [userId] = pcId.split(':');
             const initialVol = store.screenShareVolumes[userId] !== undefined ? store.screenShareVolumes[userId] : 1.0;
 
             const volumeControl = el('div', { class: 'fullscreen-volume-control' });
@@ -1318,16 +1621,9 @@ export function toggleVideoFullscreen(id, stream, username) {
 
             overlay.onmousemove = (e) => {
                 const rect = overlay.getBoundingClientRect();
-                const x = e.clientX - rect.left;
-                const y = e.clientY - rect.top;
-                const inRightHalf = x > rect.width / 2;
-                const inBottomHalf = y > rect.height / 2;
-
-                if (inRightHalf && inBottomHalf) {
-                    volumeControl.classList.add('visible');
-                } else {
-                    volumeControl.classList.remove('visible');
-                }
+                const inRightHalf = (e.clientX - rect.left) > rect.width / 2;
+                const inBottomHalf = (e.clientY - rect.top) > rect.height / 2;
+                volumeControl.classList.toggle('visible', inRightHalf && inBottomHalf);
             };
 
             overlay.onmouseleave = () => {
@@ -1344,15 +1640,19 @@ export function toggleVideoFullscreen(id, stream, username) {
             overlay.innerHTML = '';
             overlay.onmousemove = null;
             overlay.onmouseleave = null;
-            const gn = store.screenShareGainNodes.get(id);
-            if (gn) gn.gain.value = 0;
+            if (pcId) {
+                const gn = store.screenShareGainNodes.get(pcId);
+                if (gn) gn.gain.value = 0;
+            }
         };
     } else {
         overlay.classList.add('hidden');
         overlay.innerHTML = '';
         overlay.onmousemove = null;
         overlay.onmouseleave = null;
-        const gainNode = store.screenShareGainNodes.get(id);
-        if (gainNode) gainNode.gain.value = 0;
+        if (pcId) {
+            const gn = store.screenShareGainNodes.get(pcId);
+            if (gn) gn.gain.value = 0;
+        }
     }
 }

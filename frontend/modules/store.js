@@ -30,8 +30,11 @@ export const store = {
     preferAV1: localStorage.getItem('stuffchat.prefer_av1') === 'true',
     // WebRTC
     localStream: null,
-    pcs: new Map(), // userId -> RTCPeerConnection
-    voiceUsers: new Map(), // channelId -> Set of userIds
+    localCameraStream: null,
+    cameraEnabled: false,
+    iceServers: null,
+    pcs: new Map(), // pcId (userId:sessionId) -> RTCPeerConnection
+    voiceUsers: new Map(), // channelId -> Set of `${userId}:${sessionId}`
     volumeMonitors: new Map(), // userId -> VolumeMonitor instance
     gainNodes: new Map(), // pcId -> GainNode
     audioSources: new Map(), // pcId -> MediaStreamAudioSourceNode
@@ -41,7 +44,7 @@ export const store = {
     // Video streaming
     localVideoStream: null,
     screenSharing: false,
-    remoteVideoStreams: new Map(), // pcId -> MediaStream (video)
+    remoteVideoStreams: new Map(), // streamKey -> { pcId, userId, stream, kind }
     screenShareGainNodes: new Map(), // pcId -> GainNode (screen share audio)
     screenShareAudioSources: new Map(), // pcId -> MediaStreamAudioSourceNode (screen share audio)
     screenShareVolumes: JSON.parse(localStorage.getItem('stuffchat.screenshare_volumes') || '{}'), // userId -> volume for screenshare

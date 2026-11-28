@@ -1532,6 +1532,7 @@ body[data-theme="wegmans"] .emoji-picker {
     align-items: center;
 }
 
+#btnCamera.active,
 #btnScreenShare.active {
     background: rgba(46, 204, 113, 0.25);
     border-color: rgba(46, 204, 113, 0.5);
@@ -1586,6 +1587,10 @@ body[data-theme="wegmans"] .emoji-picker {
 
 .video-tile.local .video-label::after {
     content: ' (You)';
+}
+
+.video-tile.local-camera video {
+    transform: scaleX(-1);
 }
 
 /* Fullscreen Video Overlay */

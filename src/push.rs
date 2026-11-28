@@ -964,6 +964,7 @@ mod tests {
                 push_relay_server_id: Some("server-1".to_string()),
                 push_relay_server_secret: Some("secret".to_string()),
                 push_relay_timeout_secs: 5,
+                ice_servers: crate::config::default_ice_servers(),
             };
             let runtime = PushRelayRuntime::new(&cfg, db.clone()).expect("push runtime");
 

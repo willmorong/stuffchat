@@ -52,6 +52,7 @@ pub async fn test_context() -> TestContext {
             push_relay_server_id: None,
             push_relay_server_secret: None,
             push_relay_timeout_secs: 10,
+            ice_servers: stuffchat::config::default_ice_servers(),
         },
         db,
         bridge_runtime,

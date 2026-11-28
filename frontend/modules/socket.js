@@ -3,18 +3,27 @@ import { toWsUrl, $, truncateId, playNotificationSound } from './utils.js';
 import { refreshTokens } from './api.js';
 import { fetchUser } from './users.js';
 import { renderMessages, renderMessageItem, isScrolledToBottom, scrollToBottom, updateMessageReactions } from './messages.js';
-import { updateCallUI, createPeerConnection, handleSignal, reconcileCallPeers, cleanupPeerConnection, leaveCall } from './voice.js';
+import {
+    updateCallUI,
+    handleSignal,
+    reconcileCallPeers,
+    handlePeerJoined,
+    handlePeerLeft,
+    handleCallSessionReset,
+    leaveCall
+} from './voice.js';
 import { renderChannelList, markChannelRead } from './channels.js';
 import { sharePlay } from './shareplay.js';
 import { activities } from './activities/index.js';
 
 const WS_PING_INTERVAL_MS = 20000;
 const WS_PONG_TIMEOUT_MS = 5000;
-const ACCESS_TOKEN_REFRESH_LEEWAY_MS = 60000;
+const ACCESS_TOKEN_REFRESH_LEEWAY_MS = 90000;
 
 let wsPingIntervalId = null;
 let wsPongTimeoutId = null;
 let wsReconnectTimeoutId = null;
+let wsReauthTimeoutId = null;
 
 function decodeJwtPayload(token) {
     const parts = token.split('.');
@@ -38,6 +47,41 @@ function accessTokenNeedsRefresh(token) {
     if (!payload || typeof payload.exp !== 'number') return false;
 
     return (payload.exp * 1000) - Date.now() <= ACCESS_TOKEN_REFRESH_LEEWAY_MS;
+}
+
+function clearWsReauth() {
+    if (wsReauthTimeoutId) {
+        clearTimeout(wsReauthTimeoutId);
+        wsReauthTimeoutId = null;
+    }
+}
+
+function sendWsReauth(ws) {
+    if (!ws || ws.readyState !== WebSocket.OPEN || !store.accessToken) return;
+    ws.send(JSON.stringify({ type: 'reauth', token: store.accessToken }));
+}
+
+function scheduleWsReauth(ws, token = store.accessToken) {
+    clearWsReauth();
+    if (!ws || store.ws !== ws || ws.readyState !== WebSocket.OPEN || !token) return;
+
+    const payload = decodeJwtPayload(token);
+    if (!payload || typeof payload.exp !== 'number') return;
+
+    const msUntilRefresh = Math.max(5000, (payload.exp * 1000) - Date.now() - ACCESS_TOKEN_REFRESH_LEEWAY_MS);
+    wsReauthTimeoutId = setTimeout(async () => {
+        wsReauthTimeoutId = null;
+        if (store.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+        if (!store.refreshTokenId || !store.refreshToken) return;
+
+        const refreshed = await refreshTokens({ reconnectWs: false });
+        if (refreshed && store.ws === ws && ws.readyState === WebSocket.OPEN && store.accessToken) {
+            sendWsReauth(ws);
+        } else if (store.ws === ws && ws.readyState === WebSocket.OPEN) {
+            // Retry shortly if refresh failed transiently
+            wsReauthTimeoutId = setTimeout(() => scheduleWsReauth(ws, store.accessToken), 10000);
+        }
+    }, msUntilRefresh);
 }
 
 function clearWsHeartbeat() {
@@ -90,7 +134,13 @@ export async function connectWs(reconnect = false) {
 
     try {
         if (store.ws) {
-            if (store.ws.readyState === WebSocket.OPEN || store.ws.readyState === WebSocket.CONNECTING) {
+            if (store.ws.readyState === WebSocket.OPEN) {
+                if (reconnect) {
+                    sendWsReauth(store.ws);
+                }
+                return;
+            }
+            if (store.ws.readyState === WebSocket.CONNECTING) {
                 return;
             }
         }
@@ -103,19 +153,7 @@ export async function connectWs(reconnect = false) {
             }
 
             startWsHeartbeat(ws);
-
-            // Rejoin current channel
-            if (store.currentChannelId) {
-                ws.send(JSON.stringify({ type: 'join', channel_id: store.currentChannelId }));
-            }
-            // Rejoin call channel if different
-            if (store.callChannelId && store.callChannelId !== store.currentChannelId) {
-                ws.send(JSON.stringify({ type: 'join', channel_id: store.callChannelId }));
-            }
-            if (store.inCall && store.callChannelId) {
-                activities.beginJoin(store.callChannelId);
-                ws.send(JSON.stringify({ type: 'join_call', channel_id: store.callChannelId }));
-            }
+            scheduleWsReauth(ws);
         };
         ws.onmessage = (ev) => {
             try {
@@ -125,6 +163,7 @@ export async function connectWs(reconnect = false) {
         };
         ws.onclose = () => {
             clearWsHeartbeat();
+            clearWsReauth();
             if (store.ws === ws) {
                 activities.reset();
                 store.ws = null;
@@ -249,7 +288,17 @@ export function handleWsMessage(ev) {
         case 'pong':
             markWsPongReceived();
             break;
+        case 'reauth_ok':
+            if (store.ws) scheduleWsReauth(store.ws, store.accessToken);
+            break;
+        case 'reauth_error':
+            console.warn('WebSocket reauth failed:', ev.error);
+            if (store.ws && store.ws.readyState === WebSocket.OPEN) {
+                store.ws.close();
+            }
+            break;
         case 'connection_metadata': {
+            const prevSessionId = store.sessionId;
             store.sessionId = ev.session_id;
             console.log('Session ID:', store.sessionId);
             // Calculate clock offset for SharePlay sync
@@ -259,11 +308,27 @@ export function handleWsMessage(ev) {
                 store.timeOffset = serverTime - clientTime;
                 console.log('Clock offset:', store.timeOffset, 'ms (positive = server ahead)');
             }
+
+            if (store.ws && store.ws.readyState === WebSocket.OPEN) {
+                if (store.currentChannelId) {
+                    store.ws.send(JSON.stringify({ type: 'join', channel_id: store.currentChannelId }));
+                }
+                if (store.callChannelId && store.callChannelId !== store.currentChannelId) {
+                    store.ws.send(JSON.stringify({ type: 'join', channel_id: store.callChannelId }));
+                }
+                if (store.inCall && store.callChannelId) {
+                    if (prevSessionId && prevSessionId !== store.sessionId) {
+                        handleCallSessionReset();
+                    }
+                    activities.beginJoin(store.callChannelId);
+                    store.ws.send(JSON.stringify({ type: 'join_call', channel_id: store.callChannelId }));
+                }
+            }
             break;
         }
         case 'room_state': {
             const chanId = ev.channel_id || store.currentChannelId;
-            // Room state now contains pairs of [user_id, session_id]
+            // Room state contains pairs of [user_id, session_id]
             const users = new Set();
             (ev.voice_users || []).forEach(([uid, sid]) => {
                 users.add(`${uid}:${sid}`);
@@ -290,12 +355,14 @@ export function handleWsMessage(ev) {
         case 'voice_joined': {
             if (!store.voiceUsers.has(ev.channel_id)) store.voiceUsers.set(ev.channel_id, new Set());
             const compositeid = `${ev.user_id}:${ev.session_id}`;
-            store.voiceUsers.get(ev.channel_id).add(compositeid);
+            const users = store.voiceUsers.get(ev.channel_id);
+            const alreadyKnown = users.has(compositeid);
+            users.add(compositeid);
             updateCallUI();
             if (store.inCall && ev.channel_id === store.callChannelId && ev.user_id !== store.user.id) {
-                createPeerConnection(ev.user_id, ev.session_id);
+                handlePeerJoined(ev.user_id, ev.session_id);
             }
-            if (store.inCall && ev.channel_id === store.callChannelId) {
+            if (!alreadyKnown && store.inCall && ev.channel_id === store.callChannelId) {
                 playNotificationSound('join');
             }
 
@@ -304,18 +371,26 @@ export function handleWsMessage(ev) {
         case 'voice_left': {
             if (store.voiceUsers.has(ev.channel_id)) {
                 const users = store.voiceUsers.get(ev.channel_id);
-                for (const cid of users) {
-                    if (cid.startsWith(ev.user_id + ':')) {
-                        users.delete(cid);
-                        const sid = cid.split(':')[1];
-                        if (ev.channel_id === store.callChannelId && store.pcs.has(`${ev.user_id}:${sid}`)) {
-                            cleanupPeerConnection(`${ev.user_id}:${sid}`);
+                if (ev.session_id) {
+                    const cid = `${ev.user_id}:${ev.session_id}`;
+                    users.delete(cid);
+                    if (ev.channel_id === store.callChannelId) {
+                        handlePeerLeft(ev.user_id, ev.session_id);
+                    }
+                } else {
+                    for (const cid of Array.from(users)) {
+                        if (cid.startsWith(ev.user_id + ':')) {
+                            users.delete(cid);
+                            const sid = cid.split(':')[1];
+                            if (ev.channel_id === store.callChannelId) {
+                                handlePeerLeft(ev.user_id, sid);
+                            }
                         }
                     }
                 }
             }
             updateCallUI();
-            if (store.inCall && ev.channel_id === store.callChannelId) {
+            if (store.inCall && ev.channel_id === store.callChannelId && !ev.user_still_in_call) {
                 playNotificationSound('leave');
             }
 

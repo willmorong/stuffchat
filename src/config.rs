@@ -2,6 +2,27 @@ use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::path::Path;
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IceServerConfig {
+    pub urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<String>,
+}
+
+pub fn default_ice_servers() -> Vec<IceServerConfig> {
+    vec![IceServerConfig {
+        urls: vec![
+            "stun:stun.l.google.com:19302".to_string(),
+            "stun:stun1.l.google.com:19302".to_string(),
+            "stun:stun.cloudflare.com:3478".to_string(),
+        ],
+        username: None,
+        credential: None,
+    }]
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     pub listen: String,
@@ -19,6 +40,8 @@ pub struct Config {
     pub push_relay_server_id: Option<String>,
     pub push_relay_server_secret: Option<String>,
     pub push_relay_timeout_secs: u64,
+    #[serde(default = "default_ice_servers")]
+    pub ice_servers: Vec<IceServerConfig>,
 }
 
 impl Default for Config {
@@ -39,6 +62,7 @@ impl Default for Config {
             push_relay_server_id: None,
             push_relay_server_secret: None,
             push_relay_timeout_secs: 10,
+            ice_servers: default_ice_servers(),
         }
     }
 }

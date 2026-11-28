@@ -168,6 +168,17 @@ pub struct DirectSignal {
 
 #[derive(Message)]
 #[rtype(result = "()")]
+pub struct CallSignal {
+    pub channel_id: String,
+    pub from_user_id: String,
+    pub from_session_id: String,
+    pub to_user_id: String,
+    pub to_session_id: Option<String>,
+    pub data: serde_json::Value,
+}
+
+#[derive(Message)]
+#[rtype(result = "()")]
 pub struct BroadcastAll {
     pub payload: String,
 }
@@ -320,7 +331,7 @@ impl Handler<JoinVoice> for ChatServer {
             msg.user_id,
             msg.channel_id
         );
-        let (inserted, user_already_in_call, channel_was_empty) = {
+        let (inserted, user_already_in_call, channel_was_empty, users_vec) = {
             let voice_users = self
                 .voice_participants
                 .entry(msg.channel_id.clone())
@@ -328,8 +339,19 @@ impl Handler<JoinVoice> for ChatServer {
             let user_already_in_call = voice_users.iter().any(|(uid, _)| uid == &msg.user_id);
             let channel_was_empty = voice_users.is_empty();
             let inserted = voice_users.insert((msg.user_id.clone(), msg.session_id.clone()));
-            (inserted, user_already_in_call, channel_was_empty)
+            let users_vec: Vec<(String, String)> = voice_users.iter().cloned().collect();
+            (inserted, user_already_in_call, channel_was_empty, users_vec)
         };
+        if let Some(addr) = self
+            .user_sessions
+            .get(&msg.user_id)
+            .and_then(|sessions| sessions.get(&msg.session_id))
+        {
+            addr.do_send(super::session::RoomState {
+                channel_id: msg.channel_id.clone(),
+                voice_users: users_vec,
+            });
+        }
         let mut snapshot = self.activities.join(&msg.channel_id);
         snapshot["joined"] = serde_json::json!(true);
         self.send_activity_to(&msg.user_id, &msg.session_id, snapshot);
@@ -420,6 +442,58 @@ impl Handler<DirectSignal> for ChatServer {
                     s.do_send(super::session::ServerMsg {
                         payload: msg.payload.clone(),
                     });
+                }
+            }
+        }
+    }
+}
+
+impl Handler<CallSignal> for ChatServer {
+    type Result = ();
+    fn handle(&mut self, msg: CallSignal, _: &mut Context<Self>) {
+        let Some(participants) = self.voice_participants.get(&msg.channel_id) else {
+            return;
+        };
+        let sender_key = (msg.from_user_id.clone(), msg.from_session_id.clone());
+        if !participants.contains(&sender_key) {
+            log::debug!(
+                "Dropping CallSignal from non-participant user_id={} session_id={} channel_id={}",
+                msg.from_user_id,
+                msg.from_session_id,
+                msg.channel_id
+            );
+            return;
+        }
+        let Some(target_sessions) = self.user_sessions.get(&msg.to_user_id) else {
+            return;
+        };
+
+        let send_to = |addr: &actix::Addr<super::session::WsSession>, target_sid: &str| {
+            let payload = serde_json::json!({
+                "type": "webrtc_signal",
+                "channel_id": msg.channel_id,
+                "from_user_id": msg.from_user_id,
+                "from_session_id": msg.from_session_id,
+                "to_session_id": target_sid,
+                "data": msg.data,
+            })
+            .to_string();
+            addr.do_send(super::session::ServerMsg { payload });
+        };
+
+        if let Some(sid) = msg.to_session_id {
+            if participants.contains(&(msg.to_user_id.clone(), sid.clone())) {
+                if let Some(addr) = target_sessions.get(&sid) {
+                    send_to(addr, &sid);
+                }
+            }
+        } else {
+            for (sid, addr) in target_sessions {
+                if msg.to_user_id == msg.from_user_id && sid == &msg.from_session_id {
+                    continue;
+                }
+                if participants.contains(&(msg.to_user_id.clone(), sid.clone())) {
+                    send_to(addr, sid);
                 }
             }
         }
@@ -729,17 +803,20 @@ impl ChatServer {
                         bridge_runtime
                             .record_call_left(channel_id.to_string(), user_id.to_string());
                     }
-                    let payload = serde_json::json!({
-                        "type": "voice_left",
-                        "channel_id": channel_id,
-                        "user_id": user_id
-                    })
-                    .to_string();
-                    ctx.notify(Broadcast {
-                        channel_id: channel_id.to_string(),
-                        payload,
-                    });
                 }
+
+                let payload = serde_json::json!({
+                    "type": "voice_left",
+                    "channel_id": channel_id,
+                    "user_id": user_id,
+                    "session_id": session_id,
+                    "user_still_in_call": user_still_in_call
+                })
+                .to_string();
+                ctx.notify(Broadcast {
+                    channel_id: channel_id.to_string(),
+                    payload,
+                });
 
                 if let Some(update) = activity_update {
                     self.send_activity(channel_id, update);

@@ -17,7 +17,7 @@ import {
 } from './modules/messages.js';
 import {
     startCall, leaveCall, startScreenShare, stopScreenShare,
-    toggleMute, toggleDeafen
+    toggleMute, toggleDeafen, toggleCamera
 } from './modules/voice.js';
 import {
     bindSettingsEvents, applyTheme
@@ -250,6 +250,7 @@ function bindUI() {
     $('#btnLeaveCall').addEventListener('click', leaveCall);
     $('#btnMute').addEventListener('click', toggleMute);
     $('#btnDeafen').addEventListener('click', toggleDeafen);
+    $('#btnCamera').addEventListener('click', toggleCamera);
     $('#btnScreenShare').addEventListener('click', () => {
         if (store.screenSharing) {
             stopScreenShare();

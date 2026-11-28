@@ -1,15 +1,19 @@
 use super::server::{
-    Broadcast, ChatServer, Connect, DirectSignal, Disconnect, Join, Leave, SharePlayAction,
+    Broadcast, CallSignal, ChatServer, Connect, Disconnect, Join, Leave, SharePlayAction,
 };
 use crate::{auth, config::Config, db::Db, models::role::PERM_JOIN_VOICE, permissions};
 use actix::{
-    Actor, ActorContext, ActorFutureExt, Addr, AsyncContext, Handler, Message, StreamHandler,
-    WrapFuture,
+    Actor, ActorContext, ActorFutureExt, Addr, AsyncContext, Handler, Message, SpawnHandle,
+    StreamHandler, WrapFuture,
 };
 use actix_web::{Error, HttpRequest, HttpResponse, web};
 use actix_web_actors::ws;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+
+const HEARTBEAT_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+const CLIENT_HEARTBEAT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 pub async fn ws_route(
     req: HttpRequest,
@@ -52,11 +56,14 @@ pub async fn ws_route(
         user_id,
         session_id: session_id.clone(),
         server: srv.get_ref().clone(),
-        joined: None,
+        joined: HashSet::new(),
         voice_channel: None,
         db: db.get_ref().clone(),
+        cfg: cfg.get_ref().clone(),
         token_expires_at: claims.exp as i64,
+        token_expiry_handle: None,
         auth_session_id: claims.sid,
+        last_heartbeat: std::time::Instant::now(),
         activity_rate: (std::time::Instant::now(), 0),
         activity_input_rate: (std::time::Instant::now(), 0),
     };
@@ -81,33 +88,53 @@ pub struct WsSession {
     pub user_id: String,
     pub session_id: String,
     pub server: Addr<ChatServer>,
-    pub joined: Option<String>,
+    pub joined: HashSet<String>,
     pub voice_channel: Option<String>,
     pub db: Db,
+    pub cfg: Config,
     pub token_expires_at: i64,
+    token_expiry_handle: Option<SpawnHandle>,
     pub auth_session_id: Option<String>,
+    last_heartbeat: std::time::Instant,
+}
+
+impl WsSession {
+    fn schedule_token_expiry(&mut self, ctx: &mut ws::WebsocketContext<Self>) {
+        if let Some(handle) = self.token_expiry_handle.take() {
+            ctx.cancel_future(handle);
+        }
+        let seconds_left = (self.token_expires_at - Utc::now().timestamp()).max(0) as u64;
+        self.token_expiry_handle = Some(ctx.run_later(
+            std::time::Duration::from_secs(seconds_left),
+            |_actor, ctx| ctx.stop(),
+        ));
+    }
 }
 
 impl Actor for WsSession {
     type Context = ws::WebsocketContext<Self>;
     fn started(&mut self, ctx: &mut Self::Context) {
-        ctx.set_mailbox_capacity(32);
+        ctx.set_mailbox_capacity(128);
         log::info!("WsSession started: user_id={}", self.user_id);
         self.server.do_send(Connect {
             user_id: self.user_id.clone(),
             session_id: self.session_id.clone(),
             addr: ctx.address(),
         });
-        let seconds_left = (self.token_expires_at - Utc::now().timestamp()).max(0) as u64;
-        ctx.run_later(
-            std::time::Duration::from_secs(seconds_left),
-            |_actor, ctx| ctx.stop(),
-        );
-        if self.auth_session_id.is_some() {
-            ctx.run_interval(std::time::Duration::from_secs(15), |actor, ctx| {
+        self.schedule_token_expiry(ctx);
+        ctx.run_interval(HEARTBEAT_CHECK_INTERVAL, |actor, ctx| {
+            if actor.last_heartbeat.elapsed() > CLIENT_HEARTBEAT_TIMEOUT {
+                log::info!(
+                    "WsSession heartbeat timeout: user_id={} session_id={}",
+                    actor.user_id,
+                    actor.session_id
+                );
+                ctx.stop();
+                return;
+            }
+            if let Some(session_id) = actor.auth_session_id.clone() {
                 let db = actor.db.clone();
                 let user_id = actor.user_id.clone();
-                let session_id = actor.auth_session_id.clone().expect("checked session id");
                 ctx.spawn(
                     async move {
                         auth::is_session_active(&db, &user_id, &session_id)
@@ -121,8 +148,8 @@ impl Actor for WsSession {
                         }
                     }),
                 );
-            });
-        }
+            }
+        });
     }
     fn stopped(&mut self, ctx: &mut Self::Context) {
         log::info!("WsSession stopped: user_id={}", self.user_id);
@@ -130,7 +157,7 @@ impl Actor for WsSession {
             user_id: self.user_id.clone(),
             session_id: self.session_id.clone(),
         });
-        if let Some(ch) = self.joined.take() {
+        for ch in self.joined.drain() {
             self.server.do_send(Leave {
                 channel_id: ch,
                 addr: ctx.address(),
@@ -338,11 +365,15 @@ enum ClientEvent {
     },
     ActivityCommand(crate::activities::protocol::Command),
     ActivityInput(crate::activities::protocol::Input),
+    Reauth {
+        token: String,
+    },
     Ping,
 }
 
 impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for WsSession {
     fn handle(&mut self, msg: Result<ws::Message, ws::ProtocolError>, ctx: &mut Self::Context) {
+        self.last_heartbeat = std::time::Instant::now();
         match msg {
             Ok(ws::Message::Text(text)) => {
                 log::debug!("WsSession received text: {}", text);
@@ -374,18 +405,17 @@ impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for WsSession {
                                 }
                                 .into_actor(self),
                             );
-                            // Set joined optimistically - we still track the channel locally
-                            self.joined = Some(channel_id);
+                            // Track channel subscription locally
+                            self.joined.insert(channel_id);
                         }
                         ClientEvent::Leave { channel_id } => {
-                            if self.joined.as_deref() == Some(&channel_id) {
+                            if self.joined.remove(&channel_id) {
                                 self.server.do_send(Leave {
                                     channel_id,
                                     addr: ctx.address(),
                                     user_id: self.user_id.clone(),
                                     session_id: self.session_id.clone(),
                                 });
-                                self.joined = None;
                             }
                         }
                         ClientEvent::ChatMessage {
@@ -460,19 +490,13 @@ impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for WsSession {
                             to_session_id,
                             data,
                         } => {
-                            let payload = serde_json::json!({
-                                "type": "webrtc_signal",
-                                "channel_id": channel_id,
-                                "from_user_id": self.user_id,
-                                "from_session_id": self.session_id,
-                                "to_session_id": to_session_id,
-                                "data": data
-                            })
-                            .to_string();
-                            self.server.do_send(DirectSignal {
+                            self.server.do_send(CallSignal {
+                                channel_id,
+                                from_user_id: self.user_id.clone(),
+                                from_session_id: self.session_id.clone(),
                                 to_user_id,
                                 to_session_id,
-                                payload,
+                                data,
                             });
                         }
                         ClientEvent::ActivityInput(input) => {
@@ -555,6 +579,67 @@ impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for WsSession {
                                     ctx.text(crate::activities::protocol::result(&command, Some("forbidden")).to_string());
                                 }
                             }));
+                        }
+                        ClientEvent::Reauth { token } => {
+                            let claims = match auth::verify_access_token(&token, &self.cfg) {
+                                Ok(claims) if claims.sub == self.user_id => claims,
+                                _ => {
+                                    ctx.text(
+                                        serde_json::json!({
+                                            "type": "reauth_error",
+                                            "error": "unauthorized"
+                                        })
+                                        .to_string(),
+                                    );
+                                    return;
+                                }
+                            };
+                            let db = self.db.clone();
+                            let user_id = self.user_id.clone();
+                            let expected_sid = self.auth_session_id.clone();
+                            ctx.wait(
+                                async move {
+                                    if let Some(ref sid) = claims.sid {
+                                        if let Some(ref existing) = expected_sid {
+                                            if existing != sid {
+                                                return None;
+                                            }
+                                        }
+                                        if !auth::is_session_active(&db, &user_id, sid)
+                                            .await
+                                            .unwrap_or(false)
+                                        {
+                                            return None;
+                                        }
+                                    } else if expected_sid.is_some() {
+                                        return None;
+                                    }
+                                    Some((claims.exp as i64, claims.sid))
+                                }
+                                .into_actor(self)
+                                .map(|result, actor, ctx| {
+                                    if let Some((exp, sid)) = result {
+                                        actor.token_expires_at = exp;
+                                        actor.auth_session_id = sid;
+                                        actor.schedule_token_expiry(ctx);
+                                        ctx.text(
+                                            serde_json::json!({
+                                                "type": "reauth_ok",
+                                                "expires_at": exp
+                                            })
+                                            .to_string(),
+                                        );
+                                    } else {
+                                        ctx.text(
+                                            serde_json::json!({
+                                                "type": "reauth_error",
+                                                "error": "inactive_session"
+                                            })
+                                            .to_string(),
+                                        );
+                                    }
+                                }),
+                            );
                         }
                         ClientEvent::Ping => {
                             ctx.text(r#"{"type":"pong"}"#);
