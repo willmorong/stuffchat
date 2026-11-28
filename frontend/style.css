@@ -2352,3 +2352,53 @@ body[data-theme="rain"] .msg.highlight,
     font-size: 12px;
     color: var(--text-dim);
 }
+
+/* Call activities */
+.activity-toolbar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+}
+.activity-toolbar label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+}
+#activityStatus { flex: 1 1 200px; }
+#activityRoot { min-width: 0; }
+#activityError, .paint-error { color: var(--danger); }
+#activityError:empty, .paint-error:empty { display: none; }
+.paint-color { width: 40px; padding: 2px; }
+.paint-width { width: 90px; }
+.paint-surface {
+    position: relative;
+    height: min(50vh, 500px);
+    min-height: 180px;
+    margin-top: 12px;
+    overflow: hidden;
+    border: 1px solid var(--border);
+    border-radius: var(--small-radius);
+    background: #fff;
+    touch-action: none;
+    cursor: crosshair;
+}
+.paint-surface.panning { cursor: grab; }
+.paint-surface canvas { position: absolute; width: 100%; height: 100%; pointer-events: none; }
+.paint-help { color: var(--text-dim); font-size: 12px; margin-top: 8px; }
+.paint-pan[aria-pressed="true"] { background: var(--glass-strong); }
+.activity-toolbar .button { width: auto; }
+.activity-toolbar .button:disabled { opacity: 0.5; cursor: default; }
+.pong-canvas {
+    display: block;
+    width: 100%;
+    aspect-ratio: 2 / 1;
+    margin-top: 12px;
+    background: #172033;
+    border: 1px solid var(--border);
+    border-radius: var(--small-radius);
+}
+.pong-controls { margin-top: 8px; }
+.pong-controls .button { touch-action: none; user-select: none; }
+.pong-error { color: var(--danger); }
+.pong-error:empty { display: none; }

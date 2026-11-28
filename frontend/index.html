@@ -140,6 +140,9 @@
                             <button id="btnSharePlay" class="iconbtn" title="Share Play">
                                 <i class="bi bi-collection-play"></i>
                             </button>
+                            <button id="btnActivities" class="iconbtn" title="Activities" disabled>
+                                <i class="bi bi-palette"></i>
+                            </button>
                             <button id="btnLeaveCall" class="iconbtn danger" title="Leave Call">
                                 <i class="bi bi-telephone-x-fill"></i>
                             </button>
@@ -628,6 +631,27 @@
             </div>
             <div class="modal-content">
                 <div id="sourcePickerGrid" class="source-picker-grid"></div>
+            </div>
+        </div>
+    </div>
+    <!-- Activities -->
+    <div id="activitiesModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="activitiesTitle">
+        <div class="modal-backdrop"></div>
+        <div class="modal-card glass">
+            <div class="modal-header">
+                <div id="activitiesTitle" class="brand small"><i class="bi bi-palette"></i> Activities</div>
+                <button id="btnCloseActivities" class="iconbtn" title="Close"><i class="bi bi-x-lg"></i></button>
+            </div>
+            <div class="modal-content">
+                <div class="activity-toolbar">
+                    <span id="activityStatus"></span>
+                    <select id="activityKind" aria-label="Activity"><option value="paint">Paint</option><option value="pong">Pong</option></select>
+                    <button id="btnStartActivity" class="button">Start</button>
+                    <button id="btnOpenActivity" class="button" disabled>Open</button>
+                    <button id="btnStopActivity" class="button danger" disabled>Stop</button>
+                </div>
+                <div id="activityError" role="status"></div>
+                <div id="activityRoot"></div>
             </div>
         </div>
     </div>

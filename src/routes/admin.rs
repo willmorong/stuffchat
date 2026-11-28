@@ -11,7 +11,7 @@ use crate::{
     db::Db,
     errors::ApiError,
     permissions::require_admin,
-    ws::server::{BroadcastAll, ChatServer},
+    ws::server::{BroadcastAll, ChatServer, RecheckVoicePermissions},
 };
 
 #[derive(Serialize)]
@@ -350,6 +350,7 @@ pub async fn create_role(
 
 pub async fn delete_role(
     db: web::Data<Db>,
+    chat: web::Data<actix::Addr<ChatServer>>,
     user: AuthUser,
     path: web::Path<String>,
 ) -> Result<HttpResponse, ApiError> {
@@ -365,6 +366,10 @@ pub async fn delete_role(
         .bind(&role_id)
         .execute(&db.0)
         .await?;
+    chat.do_send(RecheckVoicePermissions {
+        user_id: None,
+        channel_id: None,
+    });
     admin_log::record_admin_log(
         &db.0,
         &user.user_id,
@@ -488,6 +493,10 @@ pub async fn update_user_roles(
     }
 
     tx.commit().await?;
+    chat.do_send(RecheckVoicePermissions {
+        user_id: Some(target_id.clone()),
+        channel_id: None,
+    });
 
     admin_log::record_admin_log(
         &db.0,

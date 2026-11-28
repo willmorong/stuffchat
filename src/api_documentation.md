@@ -1,6 +1,9 @@
 # Stuffchat API Documentation
 ## Overview
 Stuffchat is a real-time chat application with voice calls and SharePlay (music sharing) capabilities. The backend is written in Rust (Actix Web) and uses WebSocket for real-time events.
+
+The proposed [Activities API and modular design](../docs/activities.md) covers call-scoped Paint, Pong, and shared SNES experiences. It is a draft, not part of the implemented API below.
+
 ## Authentication
 Authentication is token-based (JWT).
 ### Endpoints

@@ -3,9 +3,10 @@ import { toWsUrl, $, truncateId, playNotificationSound } from './utils.js';
 import { refreshTokens } from './api.js';
 import { fetchUser } from './users.js';
 import { renderMessages, renderMessageItem, isScrolledToBottom, scrollToBottom, updateMessageReactions } from './messages.js';
-import { updateCallUI, createPeerConnection, handleSignal, reconcileCallPeers, cleanupPeerConnection } from './voice.js';
+import { updateCallUI, createPeerConnection, handleSignal, reconcileCallPeers, cleanupPeerConnection, leaveCall } from './voice.js';
 import { renderChannelList, markChannelRead } from './channels.js';
 import { sharePlay } from './shareplay.js';
+import { activities } from './activities/index.js';
 
 const WS_PING_INTERVAL_MS = 20000;
 const WS_PONG_TIMEOUT_MS = 5000;
@@ -90,12 +91,8 @@ export async function connectWs(reconnect = false) {
     try {
         if (store.ws) {
             if (store.ws.readyState === WebSocket.OPEN || store.ws.readyState === WebSocket.CONNECTING) {
-                // Console log disabled to reduce noise
-                // console.log('WebSocket already open or connecting');
                 return;
             }
-            // If it is closing or closed, we can overwrite it, but maybe we should close it explicitly first just in case?
-            // Usually if it's closed it's fine.
         }
         const ws = new WebSocket(url + '?token=' + encodeURIComponent(store.accessToken));
         store.ws = ws;
@@ -116,6 +113,7 @@ export async function connectWs(reconnect = false) {
                 ws.send(JSON.stringify({ type: 'join', channel_id: store.callChannelId }));
             }
             if (store.inCall && store.callChannelId) {
+                activities.beginJoin(store.callChannelId);
                 ws.send(JSON.stringify({ type: 'join_call', channel_id: store.callChannelId }));
             }
         };
@@ -128,6 +126,7 @@ export async function connectWs(reconnect = false) {
         ws.onclose = () => {
             clearWsHeartbeat();
             if (store.ws === ws) {
+                activities.reset();
                 store.ws = null;
             }
 
@@ -145,6 +144,14 @@ export async function connectWs(reconnect = false) {
 
 export function handleWsMessage(ev) {
     switch (ev.type) {
+        case 'activity_state':
+        case 'activity_event':
+        case 'activity_result':
+            activities.handle(ev);
+            break;
+        case 'voice_removed':
+            if (store.inCall && ev.channel_id === store.callChannelId) leaveCall();
+            break;
         case 'message_created': {
             if (!ev.file_url && ev.file_id) {
                 ev.file_url = `/files/${ev.file_id}/file`;
@@ -286,8 +293,6 @@ export function handleWsMessage(ev) {
             store.voiceUsers.get(ev.channel_id).add(compositeid);
             updateCallUI();
             if (store.inCall && ev.channel_id === store.callChannelId && ev.user_id !== store.user.id) {
-                // If we are in call, and someone joins, we might need to connect to them.
-                // We use (user_id, session_id) for the peer connection.
                 createPeerConnection(ev.user_id, ev.session_id);
             }
             if (store.inCall && ev.channel_id === store.callChannelId) {
@@ -298,7 +303,6 @@ export function handleWsMessage(ev) {
         }
         case 'voice_left': {
             if (store.voiceUsers.has(ev.channel_id)) {
-                // Remove all sessions for this user
                 const users = store.voiceUsers.get(ev.channel_id);
                 for (const cid of users) {
                     if (cid.startsWith(ev.user_id + ':')) {

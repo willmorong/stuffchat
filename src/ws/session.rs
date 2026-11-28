@@ -57,6 +57,8 @@ pub async fn ws_route(
         db: db.get_ref().clone(),
         token_expires_at: claims.exp as i64,
         auth_session_id: claims.sid,
+        activity_rate: (std::time::Instant::now(), 0),
+        activity_input_rate: (std::time::Instant::now(), 0),
     };
     let (addr, resp) = ws::WsResponseBuilder::new(session, &req, stream).start_with_addr()?;
 
@@ -74,6 +76,8 @@ pub async fn ws_route(
 }
 
 pub struct WsSession {
+    activity_rate: (std::time::Instant, u32),
+    activity_input_rate: (std::time::Instant, u32),
     pub user_id: String,
     pub session_id: String,
     pub server: Addr<ChatServer>,
@@ -87,6 +91,7 @@ pub struct WsSession {
 impl Actor for WsSession {
     type Context = ws::WebsocketContext<Self>;
     fn started(&mut self, ctx: &mut Self::Context) {
+        ctx.set_mailbox_capacity(32);
         log::info!("WsSession started: user_id={}", self.user_id);
         self.server.do_send(Connect {
             user_id: self.user_id.clone(),
@@ -172,16 +177,33 @@ pub struct RoomState {
     pub voice_users: Vec<(String, String)>,
 }
 
-#[derive(Message)]
-#[rtype(result = "()")]
-struct SetVoiceChannel {
-    pub channel_id: Option<String>,
-}
-
 impl Handler<ServerMsg> for WsSession {
     type Result = ();
     fn handle(&mut self, msg: ServerMsg, ctx: &mut Self::Context) {
         ctx.text(msg.payload);
+    }
+}
+
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct ActivityMsg {
+    pub value: serde_json::Value,
+}
+impl Handler<ActivityMsg> for WsSession {
+    type Result = ();
+    fn handle(&mut self, msg: ActivityMsg, ctx: &mut Self::Context) {
+        // Permission removal may have completed while this delivery was queued.
+        if msg.value["type"] != "activity_result"
+            && msg.value["channel_id"].as_str() != self.voice_channel.as_deref()
+        {
+            return;
+        }
+        let payload = msg.value.to_string();
+        if payload.len() > 2 * 1024 * 1024 {
+            ctx.stop();
+            return;
+        }
+        ctx.text(payload);
     }
 }
 
@@ -198,18 +220,53 @@ impl Handler<RoomState> for WsSession {
     }
 }
 
-impl Handler<SetVoiceChannel> for WsSession {
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct CloseSlowSession;
+impl Handler<CloseSlowSession> for WsSession {
     type Result = ();
+    fn handle(&mut self, _: CloseSlowSession, ctx: &mut Self::Context) {
+        ctx.stop();
+    }
+}
 
-    fn handle(&mut self, msg: SetVoiceChannel, _ctx: &mut Self::Context) {
-        self.voice_channel = msg.channel_id;
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct RecheckVoicePermissions;
+impl Handler<RecheckVoicePermissions> for WsSession {
+    type Result = ();
+    fn handle(&mut self, _: RecheckVoicePermissions, ctx: &mut Self::Context) {
+        let Some(channel) = self.voice_channel.clone() else {
+            return;
+        };
+        let db = self.db.clone();
+        let user = self.user_id.clone();
+        ctx.wait(
+            async move { can_join_voice_call(&db, &user, &channel).await }
+                .into_actor(self)
+                .map(|allowed, actor, ctx| {
+                    if !allowed {
+                        if let Some(channel) = actor.voice_channel.take() {
+                            actor.server.do_send(super::server::LeaveVoice {
+                                channel_id: channel.clone(),
+                                user_id: actor.user_id.clone(),
+                                session_id: actor.session_id.clone(),
+                            });
+                            ctx.text(
+                                serde_json::json!({"type":"voice_removed","channel_id":channel})
+                                    .to_string(),
+                            );
+                        }
+                    }
+                }),
+        );
     }
 }
 
 /// Check if user can read this channel
 async fn can_read(db: &crate::db::Db, user_id: &str, channel_id: &str) -> bool {
     sqlx::query_scalar::<_, i64>(
-        "SELECT can_read FROM channel_members WHERE channel_id = ? AND user_id = ?",
+        "SELECT can_read FROM channel_members JOIN channels ON channels.id = channel_members.channel_id WHERE channel_id = ? AND user_id = ? AND channels.deleted_at IS NULL",
     )
     .bind(channel_id)
     .bind(user_id)
@@ -279,6 +336,8 @@ enum ClientEvent {
         action_type: String,
         data: Option<String>,
     },
+    ActivityCommand(crate::activities::protocol::Command),
+    ActivityInput(crate::activities::protocol::Input),
     Ping,
 }
 
@@ -416,6 +475,87 @@ impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for WsSession {
                                 payload,
                             });
                         }
+                        ClientEvent::ActivityInput(input) => {
+                            if self.activity_input_rate.0.elapsed().as_secs() >= 1 {
+                                self.activity_input_rate = (std::time::Instant::now(), 0);
+                            }
+                            self.activity_input_rate.1 += 1;
+                            let error = if text.len() > 16 * 1024 {
+                                Some("invalid_payload")
+                            } else if self.activity_input_rate.1 > 30 {
+                                Some("rate_limited")
+                            } else {
+                                None
+                            };
+                            if let Some(error) = error {
+                                ctx.text(
+                                    crate::activities::protocol::input_error(&input, error)
+                                        .to_string(),
+                                );
+                                return;
+                            }
+                            let db = self.db.clone();
+                            let user = self.user_id.clone();
+                            let channel = input.channel_id.clone();
+                            ctx.wait(async move { can_join_voice_call(&db, &user, &channel).await }
+                                .into_actor(self).map(move |allowed, actor, ctx| {
+                                    if allowed {
+                                        actor.server.do_send(super::server::ActivityInput {
+                                            user_id: actor.user_id.clone(), session_id: actor.session_id.clone(), input,
+                                        });
+                                    } else {
+                                        actor.server.do_send(super::server::LeaveVoice {
+                                            channel_id: input.channel_id.clone(), user_id: actor.user_id.clone(), session_id: actor.session_id.clone(),
+                                        });
+                                        if actor.voice_channel.as_deref() == Some(&input.channel_id) {
+                                            actor.voice_channel = None;
+                                            ctx.text(serde_json::json!({"type":"voice_removed","channel_id":input.channel_id}).to_string());
+                                        }
+                                        ctx.text(crate::activities::protocol::input_error(&input, "forbidden").to_string());
+                                    }
+                                }));
+                        }
+                        ClientEvent::ActivityCommand(command) => {
+                            if self.activity_rate.0.elapsed().as_secs() >= 1 {
+                                self.activity_rate = (std::time::Instant::now(), 0);
+                            }
+                            self.activity_rate.1 += 1;
+                            let error = if text.len() > 16 * 1024 {
+                                Some("invalid_payload")
+                            } else if self.activity_rate.1 > 60 {
+                                Some("rate_limited")
+                            } else {
+                                None
+                            };
+                            if let Some(error) = error {
+                                ctx.text(
+                                    crate::activities::protocol::result(&command, Some(error))
+                                        .to_string(),
+                                );
+                                return;
+                            }
+                            let db = self.db.clone();
+                            let user = self.user_id.clone();
+                            let channel = command.channel_id.clone();
+                            ctx.wait(async move {
+                                can_join_voice_call(&db, &user, &channel).await
+                            }.into_actor(self).map(move |allowed, actor, ctx| {
+                                if allowed {
+                                    actor.server.do_send(super::server::ActivityCommand {
+                                        user_id: actor.user_id.clone(), session_id: actor.session_id.clone(), command,
+                                    });
+                                } else {
+                                    actor.server.do_send(super::server::LeaveVoice {
+                                        channel_id: command.channel_id.clone(), user_id: actor.user_id.clone(), session_id: actor.session_id.clone(),
+                                    });
+                                    if actor.voice_channel.as_deref() == Some(&command.channel_id) {
+                                        actor.voice_channel = None;
+                                        ctx.text(serde_json::json!({"type":"voice_removed","channel_id":command.channel_id}).to_string());
+                                    }
+                                    ctx.text(crate::activities::protocol::result(&command, Some("forbidden")).to_string());
+                                }
+                            }));
+                        }
                         ClientEvent::Ping => {
                             ctx.text(r#"{"type":"pong"}"#);
                         }
@@ -427,33 +567,38 @@ impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for WsSession {
                                 channel_id
                             );
                             let db = self.db.clone();
-                            let user_id = self.user_id.clone();
-                            let session_id = self.session_id.clone();
-                            let server = self.server.clone();
-                            let cid = channel_id.clone();
-                            let addr = ctx.address();
-                            ctx.spawn(
-                                async move {
-                                    if can_join_voice_call(&db, &user_id, &cid).await {
-                                        server.do_send(super::server::JoinVoice {
-                                            channel_id: cid.clone(),
-                                            user_id,
-                                            session_id,
-                                        });
-                                        addr.do_send(SetVoiceChannel {
-                                            channel_id: Some(cid),
-                                        });
-                                    } else {
-                                        log::warn!(
-                                            "User {} denied voice access to channel {}",
-                                            user_id,
-                                            cid
-                                        );
-                                    }
-                                }
-                                .into_actor(self),
+                            let user = self.user_id.clone();
+                            let channel = channel_id.clone();
+                            ctx.wait(
+                                async move { can_join_voice_call(&db, &user, &channel).await }
+                                    .into_actor(self)
+                                    .map(move |allowed, actor, ctx| {
+                                        if allowed {
+                                            if let Some(previous) =
+                                                actor.voice_channel.replace(channel_id.clone())
+                                            {
+                                                if previous != channel_id {
+                                                    actor.server.do_send(
+                                                        super::server::LeaveVoice {
+                                                            channel_id: previous,
+                                                            user_id: actor.user_id.clone(),
+                                                            session_id: actor.session_id.clone(),
+                                                        },
+                                                    );
+                                                }
+                                            }
+                                            actor.server.do_send(super::server::JoinVoice {
+                                                channel_id,
+                                                user_id: actor.user_id.clone(),
+                                                session_id: actor.session_id.clone(),
+                                            });
+                                        } else {
+                                            ctx.text(serde_json::json!({"type":"voice_removed","channel_id":channel_id}).to_string());
+                                        }
+                                    }),
                             );
                         }
+
                         ClientEvent::LeaveCall { channel_id } => {
                             log::info!(
                                 "WsSession handling LeaveCall: user_id={}, session_id={}, channel_id={}",

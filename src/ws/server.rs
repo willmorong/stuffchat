@@ -8,6 +8,8 @@ pub struct ChatServer {
     room_members: HashMap<String, HashSet<(String, String)>>, // channel_id -> set of (user_id, session_id)
     voice_participants: HashMap<String, HashSet<(String, String)>>, // channel_id -> set of (user_id, session_id)
     user_sessions: HashMap<String, HashMap<String, actix::Addr<super::session::WsSession>>>, // user_id -> { session_id -> addr }
+    activities: crate::activities::ActivityManager,
+    slow_activity_sessions: HashSet<String>,
     pub shareplay_states: HashMap<String, SharePlayState>,
     bridge_runtime: Option<crate::bridge::BridgeRuntime>,
     push_runtime: Option<PushRelayRuntime>,
@@ -23,6 +25,8 @@ impl ChatServer {
             room_members: HashMap::new(),
             voice_participants: HashMap::new(),
             user_sessions: HashMap::new(),
+            activities: Default::default(),
+            slow_activity_sessions: HashSet::new(),
             shareplay_states: HashMap::new(),
             bridge_runtime,
             push_runtime,
@@ -32,6 +36,13 @@ impl ChatServer {
 
 impl Actor for ChatServer {
     type Context = Context<Self>;
+    fn started(&mut self, ctx: &mut Self::Context) {
+        ctx.run_interval(std::time::Duration::from_millis(10), |server, _ctx| {
+            for (channel, snapshot) in server.activities.tick(std::time::Instant::now()) {
+                server.send_activity(&channel, snapshot);
+            }
+        });
+    }
 }
 
 impl ChatServer {
@@ -285,50 +296,7 @@ impl Handler<Leave> for ChatServer {
                 self.room_members.remove(&msg.channel_id);
             }
         }
-        // If user was in voice, remove them
-        if let Some(voice_users) = self.voice_participants.get_mut(&msg.channel_id) {
-            if voice_users.remove(&(msg.user_id.clone(), msg.session_id)) {
-                // Check if any other session of this user is still in the voice call
-                let user_still_in_call = voice_users.iter().any(|(uid, _)| uid == &msg.user_id);
-
-                if !user_still_in_call {
-                    if let Some(bridge_runtime) = &self.bridge_runtime {
-                        bridge_runtime
-                            .record_call_left(msg.channel_id.clone(), msg.user_id.clone());
-                    }
-                    // Broadcast voice_left only if no more sessions of this user are in the call
-                    let payload = serde_json::json!({
-                        "type": "voice_left",
-                        "channel_id": msg.channel_id,
-                        "user_id": msg.user_id
-                    })
-                    .to_string();
-                    ctx.notify(Broadcast {
-                        channel_id: msg.channel_id.clone(),
-                        payload,
-                    });
-                }
-
-                // If NO ONE is left in voice, clean up SharePlay
-                if voice_users.is_empty() {
-                    if let Some(state) = self.shareplay_states.remove(&msg.channel_id) {
-                        crate::shareplay::cleanup_channel_files(&state);
-                        log::info!("Cleaned up SharePlay for empty channel {}", msg.channel_id);
-
-                        // Notify clients
-                        let clear_payload = serde_json::json!({
-                            "type": "shareplay_cleared",
-                            "channel_id": msg.channel_id
-                        })
-                        .to_string();
-                        ctx.notify(Broadcast {
-                            channel_id: msg.channel_id.clone(),
-                            payload: clear_payload,
-                        });
-                    }
-                }
-            }
-        }
+        self.remove_voice(&msg.channel_id, &msg.user_id, &msg.session_id, ctx);
     }
 }
 impl Handler<Broadcast> for ChatServer {
@@ -362,6 +330,9 @@ impl Handler<JoinVoice> for ChatServer {
             let inserted = voice_users.insert((msg.user_id.clone(), msg.session_id.clone()));
             (inserted, user_already_in_call, channel_was_empty)
         };
+        let mut snapshot = self.activities.join(&msg.channel_id);
+        snapshot["joined"] = serde_json::json!(true);
+        self.send_activity_to(&msg.user_id, &msg.session_id, snapshot);
         if inserted {
             if !user_already_in_call {
                 if let Some(bridge_runtime) = &self.bridge_runtime {
@@ -395,53 +366,7 @@ impl Handler<JoinVoice> for ChatServer {
 impl Handler<LeaveVoice> for ChatServer {
     type Result = ();
     fn handle(&mut self, msg: LeaveVoice, ctx: &mut Context<Self>) {
-        log::info!(
-            "ChatServer handling LeaveVoice: user_id={}, channel_id={}",
-            msg.user_id,
-            msg.channel_id
-        );
-        if let Some(voice_users) = self.voice_participants.get_mut(&msg.channel_id) {
-            if voice_users.remove(&(msg.user_id.clone(), msg.session_id)) {
-                // Check if any other session of this user is still in the voice call
-                let user_still_in_call = voice_users.iter().any(|(uid, _)| uid == &msg.user_id);
-
-                if !user_still_in_call {
-                    if let Some(bridge_runtime) = &self.bridge_runtime {
-                        bridge_runtime
-                            .record_call_left(msg.channel_id.clone(), msg.user_id.clone());
-                    }
-                    let payload = serde_json::json!({
-                        "type": "voice_left",
-                        "channel_id": msg.channel_id,
-                        "user_id": msg.user_id
-                    })
-                    .to_string();
-                    ctx.notify(Broadcast {
-                        channel_id: msg.channel_id.clone(),
-                        payload,
-                    });
-                }
-
-                // If NO ONE is left in voice, clean up SharePlay
-                if voice_users.is_empty() {
-                    if let Some(state) = self.shareplay_states.remove(&msg.channel_id) {
-                        crate::shareplay::cleanup_channel_files(&state);
-                        log::info!("Cleaned up SharePlay for empty channel {}", msg.channel_id);
-
-                        // Notify clients
-                        let clear_payload = serde_json::json!({
-                            "type": "shareplay_cleared",
-                            "channel_id": msg.channel_id
-                        })
-                        .to_string();
-                        ctx.notify(Broadcast {
-                            channel_id: msg.channel_id.clone(),
-                            payload: clear_payload,
-                        });
-                    }
-                }
-            }
-        }
+        self.remove_voice(&msg.channel_id, &msg.user_id, &msg.session_id, ctx);
     }
 }
 
@@ -457,7 +382,12 @@ impl Handler<Connect> for ChatServer {
 
 impl Handler<Disconnect> for ChatServer {
     type Result = ();
-    fn handle(&mut self, msg: Disconnect, _: &mut Context<Self>) {
+    fn handle(&mut self, msg: Disconnect, ctx: &mut Context<Self>) {
+        self.slow_activity_sessions.remove(&msg.session_id);
+        let channels: Vec<_> = self.voice_participants.keys().cloned().collect();
+        for channel in channels {
+            self.remove_voice(&channel, &msg.user_id, &msg.session_id, ctx);
+        }
         if let Some(sessions) = self.user_sessions.get_mut(&msg.user_id) {
             sessions.remove(&msg.session_id);
             if sessions.is_empty() {
@@ -776,5 +706,285 @@ impl Handler<GetSharePlayThumbnailPath> for ChatServer {
             }
         }
         Ok(None)
+    }
+}
+
+impl ChatServer {
+    fn remove_voice(
+        &mut self,
+        channel_id: &str,
+        user_id: &str,
+        session_id: &str,
+        ctx: &mut Context<Self>,
+    ) {
+        if let Some(voice_users) = self.voice_participants.get_mut(channel_id) {
+            if voice_users.remove(&(user_id.to_string(), session_id.to_string())) {
+                let empty = voice_users.is_empty();
+                let activity_update = self.activities.depart(channel_id, session_id, empty);
+                // Check if any other session of this user is still in the voice call
+                let user_still_in_call = voice_users.iter().any(|(uid, _)| uid == user_id);
+
+                if !user_still_in_call {
+                    if let Some(bridge_runtime) = &self.bridge_runtime {
+                        bridge_runtime
+                            .record_call_left(channel_id.to_string(), user_id.to_string());
+                    }
+                    let payload = serde_json::json!({
+                        "type": "voice_left",
+                        "channel_id": channel_id,
+                        "user_id": user_id
+                    })
+                    .to_string();
+                    ctx.notify(Broadcast {
+                        channel_id: channel_id.to_string(),
+                        payload,
+                    });
+                }
+
+                if let Some(update) = activity_update {
+                    self.send_activity(channel_id, update);
+                }
+                // If NO ONE is left in voice, clean up SharePlay
+                if empty {
+                    if let Some(state) = self.shareplay_states.remove(channel_id) {
+                        crate::shareplay::cleanup_channel_files(&state);
+                        log::info!("Cleaned up SharePlay for empty channel {}", channel_id);
+
+                        // Notify clients
+                        let clear_payload = serde_json::json!({
+                            "type": "shareplay_cleared",
+                            "channel_id": channel_id
+                        })
+                        .to_string();
+                        ctx.notify(Broadcast {
+                            channel_id: channel_id.to_string(),
+                            payload: clear_payload,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    fn send_activity_to(&mut self, user: &str, session: &str, value: serde_json::Value) {
+        if self.slow_activity_sessions.contains(session) {
+            return;
+        }
+        if let Some(addr) = self.user_sessions.get(user).and_then(|s| s.get(session)) {
+            if addr
+                .try_send(super::session::ActivityMsg { value })
+                .is_err()
+            {
+                self.slow_activity_sessions.insert(session.into());
+                addr.do_send(super::session::CloseSlowSession);
+            }
+        }
+    }
+    fn send_activity(&mut self, channel: &str, value: serde_json::Value) {
+        if let Some(members) = self.voice_participants.get(channel).cloned() {
+            for (user, session) in members {
+                self.send_activity_to(&user, &session, value.clone());
+            }
+        }
+    }
+}
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct ActivityCommand {
+    pub user_id: String,
+    pub session_id: String,
+    pub command: crate::activities::protocol::Command,
+}
+impl Handler<ActivityCommand> for ChatServer {
+    type Result = ();
+    fn handle(&mut self, msg: ActivityCommand, _: &mut Context<Self>) {
+        let c = &msg.command;
+        let outcome = if !self
+            .voice_participants
+            .get(&c.channel_id)
+            .is_some_and(|m| m.contains(&(msg.user_id.clone(), msg.session_id.clone())))
+        {
+            Err("not_in_call")
+        } else {
+            self.activities.command(&msg.user_id, &msg.session_id, c)
+        };
+        let error = match outcome {
+            Ok(value) => {
+                if c.op == "sync" {
+                    self.send_activity_to(&msg.user_id, &msg.session_id, value);
+                } else {
+                    self.send_activity(&c.channel_id, value);
+                }
+                None
+            }
+            Err(error) => Some(error),
+        };
+        self.send_activity_to(
+            &msg.user_id,
+            &msg.session_id,
+            crate::activities::protocol::result(c, error),
+        );
+    }
+}
+
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct RecheckVoicePermissions {
+    pub user_id: Option<String>,
+    pub channel_id: Option<String>,
+}
+impl Handler<RecheckVoicePermissions> for ChatServer {
+    type Result = ();
+    fn handle(&mut self, msg: RecheckVoicePermissions, _: &mut Context<Self>) {
+        for (channel, members) in &self.voice_participants {
+            if msg.channel_id.as_ref().is_some_and(|id| id != channel) {
+                continue;
+            }
+            for (user, session) in members {
+                if msg.user_id.as_ref().is_some_and(|id| id != user) {
+                    continue;
+                }
+                if let Some(addr) = self.user_sessions.get(user).and_then(|s| s.get(session)) {
+                    addr.do_send(super::session::RecheckVoicePermissions);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod activity_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[actix_web::test]
+    async fn activity_commands_require_exact_voice_session_and_last_leave_resets_call() {
+        let mut server = ChatServer::new(None, None);
+        let mut ctx = Context::<ChatServer>::new();
+        let join = |session: &str| JoinVoice {
+            channel_id: "room".into(),
+            user_id: "user".into(),
+            session_id: session.into(),
+        };
+        Handler::<JoinVoice>::handle(&mut server, join("first"), &mut ctx);
+        let initial = server.activities.snapshot("room").unwrap();
+        let command = crate::activities::protocol::Command {
+            channel_id: "room".into(),
+            call_id: initial["call_id"].as_str().unwrap().into(),
+            activity_id: None,
+            request_id: uuid::Uuid::new_v4().to_string(),
+            op: "start".into(),
+            data: json!({"kind":"paint","config":{}}),
+        };
+        // A channel subscriber and another socket of a joined user are both outsiders.
+        server.room_members.insert(
+            "room".into(),
+            HashSet::from([("reader".into(), "reader-session".into())]),
+        );
+        for (user, session) in [
+            ("reader", "reader-session"),
+            ("user", "second"),
+            ("other", "first"),
+        ] {
+            Handler::<ActivityCommand>::handle(
+                &mut server,
+                ActivityCommand {
+                    user_id: user.into(),
+                    session_id: session.into(),
+                    command: command.clone(),
+                },
+                &mut ctx,
+            );
+            assert_eq!(server.activities.snapshot("room").unwrap(), initial);
+        }
+        Handler::<ActivityCommand>::handle(
+            &mut server,
+            ActivityCommand {
+                user_id: "user".into(),
+                session_id: "first".into(),
+                command: command.clone(),
+            },
+            &mut ctx,
+        );
+        let active = server.activities.snapshot("room").unwrap();
+        assert!(!active["active"].is_null());
+        Handler::<JoinVoice>::handle(&mut server, join("second"), &mut ctx);
+        Handler::<LeaveVoice>::handle(
+            &mut server,
+            LeaveVoice {
+                channel_id: "room".into(),
+                user_id: "user".into(),
+                session_id: "first".into(),
+            },
+            &mut ctx,
+        );
+        assert_eq!(server.activities.snapshot("room").unwrap(), active);
+        // Repeated removal must leave the remaining session's call intact.
+        Handler::<LeaveVoice>::handle(
+            &mut server,
+            LeaveVoice {
+                channel_id: "room".into(),
+                user_id: "user".into(),
+                session_id: "first".into(),
+            },
+            &mut ctx,
+        );
+        assert_eq!(server.activities.snapshot("room").unwrap(), active);
+        Handler::<Disconnect>::handle(
+            &mut server,
+            Disconnect {
+                user_id: "user".into(),
+                session_id: "second".into(),
+            },
+            &mut ctx,
+        );
+        assert!(server.activities.snapshot("room").is_none());
+        Handler::<JoinVoice>::handle(&mut server, join("third"), &mut ctx);
+        let replacement = server.activities.snapshot("room").unwrap();
+        assert_ne!(replacement["call_id"], initial["call_id"]);
+        Handler::<ActivityCommand>::handle(
+            &mut server,
+            ActivityCommand {
+                user_id: "user".into(),
+                session_id: "third".into(),
+                command,
+            },
+            &mut ctx,
+        );
+        assert_eq!(server.activities.snapshot("room").unwrap(), replacement);
+    }
+}
+
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct ActivityInput {
+    pub user_id: String,
+    pub session_id: String,
+    pub input: crate::activities::protocol::Input,
+}
+impl Handler<ActivityInput> for ChatServer {
+    type Result = ();
+    fn handle(&mut self, msg: ActivityInput, _: &mut Context<Self>) {
+        let input = &msg.input;
+        let result = if !self
+            .voice_participants
+            .get(&input.channel_id)
+            .is_some_and(|members| members.contains(&(msg.user_id.clone(), msg.session_id.clone())))
+        {
+            Err("not_in_call")
+        } else {
+            self.activities.input(
+                &msg.user_id,
+                &msg.session_id,
+                input,
+                std::time::Instant::now(),
+            )
+        };
+        if let Err(error) = result {
+            self.send_activity_to(
+                &msg.user_id,
+                &msg.session_id,
+                crate::activities::protocol::input_error(input, error),
+            );
+        }
     }
 }

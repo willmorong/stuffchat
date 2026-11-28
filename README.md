@@ -14,6 +14,7 @@ Frontend is plain vanilla HTML/CSS/JS. Database is SQLite using sqlx to talk to 
 - Custom emojis and reactions
 - Message replies and edits
 - Synced playlists in calls for listening parties with auto-download
+- Live Activities in calls, including a shared Paint canvas
 - Invite codes and user controls
 
 ## Installation

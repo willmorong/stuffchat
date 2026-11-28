@@ -1,6 +1,11 @@
 use crate::{
-    admin_log, auth::AuthUser, db::Db, errors::ApiError, models::role::PERM_CREATE_CHANNELS,
+    admin_log,
+    auth::AuthUser,
+    db::Db,
+    errors::ApiError,
+    models::role::PERM_CREATE_CHANNELS,
     permissions,
+    ws::server::{ChatServer, RecheckVoicePermissions},
 };
 use actix_web::{HttpResponse, web};
 use chrono::Utc;
@@ -341,6 +346,7 @@ pub async fn create_channel(
 
 pub async fn delete_channel(
     db: web::Data<Db>,
+    chat: web::Data<actix::Addr<ChatServer>>,
     user: AuthUser,
     path: web::Path<String>,
 ) -> Result<HttpResponse, ApiError> {
@@ -361,6 +367,10 @@ pub async fn delete_channel(
         .bind(&id)
         .execute(&db.0)
         .await?;
+    chat.do_send(RecheckVoicePermissions {
+        user_id: None,
+        channel_id: Some(id.clone()),
+    });
     admin_log::record_admin_log(
         &db.0,
         &user.user_id,
@@ -399,6 +409,7 @@ pub async fn join_channel(
 
 pub async fn leave_channel(
     db: web::Data<Db>,
+    chat: web::Data<actix::Addr<ChatServer>>,
     user: AuthUser,
     path: web::Path<String>,
 ) -> Result<HttpResponse, ApiError> {
@@ -418,6 +429,10 @@ pub async fn leave_channel(
         .bind(&user.user_id)
         .execute(&db.0)
         .await?;
+    chat.do_send(RecheckVoicePermissions {
+        user_id: Some(user.user_id.clone()),
+        channel_id: Some(id),
+    });
     Ok(HttpResponse::Ok().finish())
 }
 
@@ -525,6 +540,7 @@ pub struct ModifyMembersReq {
 
 pub async fn modify_members(
     db: web::Data<Db>,
+    chat: web::Data<actix::Addr<ChatServer>>,
     user: AuthUser,
     path: web::Path<String>,
     body: web::Json<ModifyMembersReq>,
@@ -559,6 +575,10 @@ pub async fn modify_members(
                 .bind(uid)
                 .execute(&db.0)
                 .await?;
+            chat.do_send(RecheckVoicePermissions {
+                user_id: Some(uid.clone()),
+                channel_id: Some(id.clone()),
+            });
         }
     }
 

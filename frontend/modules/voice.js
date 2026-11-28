@@ -2,6 +2,7 @@ import { store } from './store.js';
 import { $ } from './utils.js';
 import { playNotificationSound, buildAvatarUrl, el } from './utils.js';
 import { sharePlay } from './shareplay.js';
+import { activities } from './activities/index.js';
 
 let sharedAudioCtx = null;
 
@@ -964,6 +965,7 @@ export async function startCall() {
     await getAudioCtx();
 
     updateCallUI();
+    activities.beginJoin(store.callChannelId);
     store.ws.send(JSON.stringify({ type: 'join_call', channel_id: store.callChannelId }));
 
     const existingUsers = store.voiceUsers.get(store.callChannelId) || new Set();
@@ -981,6 +983,7 @@ export async function startCall() {
 export function leaveCall() {
     if (!store.inCall) return;
     store.inCall = false;
+    activities.reset();
     playNotificationSound('leave');
 
     if (store.screenSharing) {
