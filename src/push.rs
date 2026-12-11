@@ -14,6 +14,7 @@ type HmacSha256 = Hmac<Sha256>;
 
 const PUSH_PROVIDER: &str = "relay";
 const DEFAULT_POLL_INTERVAL_SECS: u64 = 5;
+const MAX_ATTEMPTS: i64 = 10;
 const MAX_DISPATCH_BATCH: i64 = 25;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -197,6 +198,12 @@ struct PendingPushEvent {
 
 impl PushRelayRuntime {
     pub fn new(cfg: &Config, db: Db) -> Result<Self, String> {
+        let runtime = Self::without_worker(cfg, db)?;
+        runtime.spawn_worker();
+        Ok(runtime)
+    }
+
+    fn without_worker(cfg: &Config, db: Db) -> Result<Self, String> {
         let relay_url_raw = cfg
             .push_relay_url
             .as_deref()
@@ -236,7 +243,6 @@ impl PushRelayRuntime {
                 notify: Notify::new(),
             }),
         };
-        runtime.spawn_worker();
         Ok(runtime)
     }
 
@@ -297,12 +303,18 @@ impl PushRelayRuntime {
     fn spawn_worker(&self) {
         let runtime = self.clone();
         tokio::spawn(async move {
+            let mut prune = tokio::time::interval(Duration::from_secs(3600));
             loop {
                 if let Err(err) = runtime.dispatch_pending_once().await {
                     log::error!("push relay dispatch failed: {err}");
                 }
 
                 tokio::select! {
+                    _ = prune.tick() => {
+                        if let Err(err) = runtime.inner.prune().await {
+                            log::error!("push retention failed: {err}");
+                        }
+                    }
                     _ = sleep(Duration::from_secs(DEFAULT_POLL_INTERVAL_SECS)) => {}
                     _ = runtime.inner.notify.notified() => {}
                 }
@@ -448,11 +460,30 @@ impl PushRelayRuntime {
 }
 
 impl PushRelayRuntimeInner {
+    async fn prune(&self) -> Result<(), sqlx::Error> {
+        let now = Utc::now();
+        sqlx::query("DELETE FROM push_events WHERE dispatched_at < ? OR failed_at < ?")
+            .bind(now - ChronoDuration::days(7))
+            .bind(now - ChronoDuration::days(30))
+            .execute(&self.db.0)
+            .await?;
+        Ok(())
+    }
+
+    async fn fail(&self, id: &str, attempts: i64, error: &str) -> Result<(), String> {
+        let now = Utc::now();
+        sqlx::query("UPDATE push_events SET failed_at = ?, updated_at = ?, attempt_count = ?, last_error = ? WHERE id = ?")
+            .bind(now).bind(now).bind(attempts).bind(error).bind(id)
+            .execute(&self.db.0).await.map_err(|err| err.to_string())?;
+        log::warn!("push event {id} failed permanently: {error}");
+        Ok(())
+    }
+
     async fn dispatch_pending_once(&self) -> Result<usize, String> {
         let pending_rows = sqlx::query(
             "SELECT id, event_id, event_type, payload_json, attempt_count
              FROM push_events
-             WHERE dispatched_at IS NULL AND next_attempt_at <= ?
+             WHERE dispatched_at IS NULL AND failed_at IS NULL AND next_attempt_at <= ?
              ORDER BY created_at ASC
              LIMIT ?",
         )
@@ -464,22 +495,37 @@ impl PushRelayRuntimeInner {
 
         let mut dispatched = 0usize;
         for row in pending_rows {
-            let event_type = parse_push_event_type(row.get::<String, _>("event_type").as_str())
-                .ok_or_else(|| "invalid push event type in queue".to_string())?;
-            let payload_json: String = row.get("payload_json");
-            let payload: QueuedPushPayload =
-                serde_json::from_str(&payload_json).map_err(|err| err.to_string())?;
+            let id: String = row.get("id");
+            let attempts: i64 = row.get("attempt_count");
+            if attempts >= MAX_ATTEMPTS {
+                self.fail(&id, attempts, "retry limit reached").await?;
+                continue;
+            }
+            let Some(event_type) = parse_push_event_type(row.get("event_type")) else {
+                self.fail(&id, attempts, "invalid event type").await?;
+                continue;
+            };
+            let payload = match serde_json::from_str(row.get("payload_json")) {
+                Ok(payload) => payload,
+                Err(err) => {
+                    self.fail(&id, attempts, &err.to_string()).await?;
+                    continue;
+                }
+            };
             let event = PendingPushEvent {
-                id: row.get("id"),
+                id,
                 event_id: row.get("event_id"),
                 event_type,
                 payload,
-                attempt_count: row.get("attempt_count"),
+                attempt_count: attempts,
             };
 
             match self.dispatch_event(&event).await {
                 Ok(()) => {
                     dispatched += 1;
+                }
+                Err(err) if attempts + 1 >= MAX_ATTEMPTS => {
+                    self.fail(&event.id, attempts + 1, &err).await?;
                 }
                 Err(err) => {
                     self.mark_retry(&event.id, event.attempt_count + 1, &err)
@@ -933,6 +979,38 @@ mod tests {
         assert_eq!(dispatched_count, 1);
     }
 
+    #[tokio::test]
+    async fn failed_events_do_not_block_dispatch_and_retention_preserves_pending() {
+        let h = TestHarness::new("http://127.0.0.1:9").await;
+        insert_user(&h.db, "user-1", "alice").await;
+        insert_user(&h.db, "user-2", "bob").await;
+        insert_channel(&h.db, "channel-1", "general", true).await;
+        insert_member(&h.db, "channel-1", "user-2").await;
+        for (id, kind, attempts) in [
+            ("bad", "message", 0),
+            ("unknown", "other", 0),
+            ("old", "message", MAX_ATTEMPTS),
+        ] {
+            sqlx::query("INSERT INTO push_events(id,event_id,event_type,channel_id,actor_user_id,payload_json,attempt_count,next_attempt_at,created_at,updated_at)
+                VALUES (?,?,?,'channel-1','user-1','{',?,'2000','2000','2000')")
+                .bind(id).bind(id).bind(kind).bind(attempts).execute(&h.db.0).await.unwrap();
+        }
+        h.runtime
+            .enqueue_call_started("channel-1".into(), "user-1".into(), vec![])
+            .await
+            .unwrap();
+        assert_eq!(h.runtime.dispatch_pending_once().await.unwrap(), 1);
+        assert_eq!(h.runtime.dispatch_pending_once().await.unwrap(), 0);
+        h.runtime.inner.prune().await.unwrap();
+        let count =
+            || sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM push_events").fetch_one(&h.db.0);
+        assert_eq!(count().await.unwrap(), 4);
+        sqlx::query("UPDATE push_events SET failed_at = CASE WHEN id='bad' THEN NULL WHEN failed_at IS NOT NULL THEN '2000' END,
+            dispatched_at = CASE WHEN dispatched_at IS NOT NULL THEN '2000' END").execute(&h.db.0).await.unwrap();
+        h.runtime.inner.prune().await.unwrap();
+        assert_eq!(count().await.unwrap(), 1);
+    }
+
     struct TestHarness {
         _root_dir: PathBuf,
         db: Db,
@@ -966,7 +1044,7 @@ mod tests {
                 push_relay_timeout_secs: 5,
                 ice_servers: crate::config::default_ice_servers(),
             };
-            let runtime = PushRelayRuntime::new(&cfg, db.clone()).expect("push runtime");
+            let runtime = PushRelayRuntime::without_worker(&cfg, db.clone()).expect("push runtime");
 
             Self {
                 _root_dir: root_dir,
