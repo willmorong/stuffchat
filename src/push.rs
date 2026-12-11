@@ -246,24 +246,14 @@ impl PushRelayRuntime {
         Ok(runtime)
     }
 
-    pub async fn enqueue_message_event(
-        &self,
+    pub(crate) async fn queue_message(
+        tx: &mut sqlx::SqliteConnection,
         channel: PushChannelInfo,
         actor: PushActorInfo,
         message: PushMessageInfo,
         recipient_user_ids: Vec<String>,
         occurred_at: DateTime<Utc>,
     ) -> Result<(), sqlx::Error> {
-        if recipient_user_ids.is_empty() {
-            log::info!(
-                "skipping message push enqueue: message_id={} channel_id={} actor_user_id={} reason=no_recipients",
-                message.id,
-                channel.id,
-                actor.id
-            );
-            return Ok(());
-        }
-
         let event_id = format!("msg:{}", message.id);
         let payload = QueuedPushPayload {
             occurred_at,
@@ -273,10 +263,11 @@ impl PushRelayRuntime {
             recipient_user_ids,
         };
 
-        self.insert_event(PushEventType::Message, event_id, payload)
-            .await?;
+        Self::insert_event(tx, PushEventType::Message, event_id, payload).await
+    }
+
+    pub(crate) fn wake_worker(&self) {
         self.inner.notify.notify_one();
-        Ok(())
     }
 
     pub fn record_call_started(
@@ -388,7 +379,8 @@ impl PushRelayRuntime {
             recipient_user_ids,
         };
 
-        self.insert_event(
+        Self::insert_event(
+            &self.inner.db.0,
             PushEventType::CallStarted,
             format!("call:{channel_id}:{}", occurred_at.timestamp_millis()),
             payload,
@@ -399,8 +391,8 @@ impl PushRelayRuntime {
         Ok(())
     }
 
-    async fn insert_event(
-        &self,
+    async fn insert_event<'a>(
+        executor: impl sqlx::Executor<'a, Database = sqlx::Sqlite>,
         event_type: PushEventType,
         event_id: String,
         payload: QueuedPushPayload,
@@ -411,10 +403,10 @@ impl PushRelayRuntime {
             .map_err(|err| sqlx::Error::Protocol(err.to_string()))?;
 
         let result = sqlx::query(
-            "INSERT OR IGNORE INTO push_events(
+            "INSERT INTO push_events(
                 id, event_id, event_type, channel_id, actor_user_id, payload_json,
                 attempt_count, next_attempt_at, created_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
+             ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?) ON CONFLICT(event_id) DO NOTHING",
         )
         .bind(uuid::Uuid::new_v4().to_string())
         .bind(&event_id)
@@ -425,7 +417,7 @@ impl PushRelayRuntime {
         .bind(now)
         .bind(now)
         .bind(now)
-        .execute(&self.inner.db.0)
+        .execute(executor)
         .await?;
 
         let message_id = payload
@@ -948,11 +940,14 @@ mod tests {
             }),
             recipient_user_ids: vec!["user-2".to_string()],
         };
-        harness
-            .runtime
-            .insert_event(PushEventType::Message, "msg:message-1".to_string(), payload)
-            .await
-            .expect("insert message event");
+        PushRelayRuntime::insert_event(
+            &harness.db.0,
+            PushEventType::Message,
+            "msg:message-1".to_string(),
+            payload,
+        )
+        .await
+        .expect("insert message event");
 
         harness
             .runtime

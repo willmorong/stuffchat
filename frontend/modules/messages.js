@@ -856,7 +856,12 @@ export async function sendMessage() {
     try {
         await apiFetch(`/api/channels/${store.currentChannelId}/messages`, {
             method: 'POST',
-            body: JSON.stringify({ content: content || null, file_id: file_id || null, replying_to: replyingToId })
+            body: JSON.stringify({
+                client_message_id: globalThis.crypto?.randomUUID?.(),
+                content: content || null,
+                file_id: file_id || null,
+                replying_to: replyingToId
+            })
         });
     } catch (e) {
         alert('Send failed: ' + e.message);

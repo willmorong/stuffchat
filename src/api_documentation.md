@@ -82,7 +82,7 @@ All endpoints below require `Authorization: Bearer <access_token>` header.
 - `POST /api/channels/{id}/members`: Add/remove members. Body: `{ "add": [...], "remove": [...] }`. Requires channel manager rights: channel owner, or `PERM_ADMIN_ALL`, or `PERM_MANAGE_CHANNELS`.
 ### Messages
 - `GET /api/channels/{id}/messages`: List messages. Query: `?before=<message_id>&limit=50`.
-- `POST /api/channels/{id}/messages`: Post message. Body: `{ "content": "..." (opt), "file_id": "..." (opt), "replying_to": "..." (opt) } (`PERM_POST_MESSAGES` plus channel `can_write`).
+- `POST /api/channels/{id}/messages` requires `PERM_POST_MESSAGES` and channel `can_write`. Supply `content`, `file_id`, or both. The optional fields are `replying_to` and `client_message_id`. Reuse the same `client_message_id` UUID and original body on retries for the same user and channel to receive the existing ID without another broadcast. A different body returns 409.
 - `GET /api/messages/search`: Search messages across readable channels. Query: `?q=<query>&tz=<offset>&limit=25&cursor=<token>` (cursor optional, `tz` required for date-only modifiers).
 - `GET /api/messages/{id}`: Get message by ID.
 - `GET /api/messages/{id}/context`: Load a window of messages around a specific message. Query: `?before=30&after=20`.

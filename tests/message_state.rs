@@ -84,3 +84,64 @@ async fn simultaneous_reaction_toggles_cancel_out() {
         .unwrap();
     assert_eq!(count, 0);
 }
+
+#[actix_web::test]
+async fn post_and_push_commit_together_and_retries_return_one_id() {
+    use stuffchat::{permissions, push::PushRelayRuntime, routes::messages};
+    let mut ctx = fixture().await;
+    common::insert_user(&ctx.db, "bob", "bob").await;
+    permissions::seed_default_roles(&ctx.db).await.unwrap();
+    sqlx::query("INSERT INTO channel_members(channel_id,user_id,can_read,can_write,can_manage) VALUES ('one','bob',1,1,0)")
+        .execute(&ctx.db.0).await.unwrap();
+    ctx.cfg.push_relay_url = Some("http://127.0.0.1:9".into());
+    ctx.cfg.push_relay_server_id = Some("test".into());
+    ctx.cfg.push_relay_server_secret = Some("test".into());
+    let push = web::Data::new(Some(
+        PushRelayRuntime::new(&ctx.cfg, ctx.db.clone()).unwrap(),
+    ));
+    let client_id = uuid::Uuid::new_v4();
+    let post = |text: &str| {
+        messages::post_message(
+            web::Data::new(ctx.db.clone()),
+            web::Data::new(ctx.chat_server.clone()),
+            push.clone(),
+            user(),
+            web::Path::from("one".to_owned()),
+            web::Json(messages::PostMessageReq {
+                content: Some(text.into()),
+                client_message_id: Some(client_id),
+                file_id: None,
+                replying_to: None,
+            }),
+        )
+    };
+    sqlx::query("CREATE TRIGGER reject_push BEFORE INSERT ON push_events BEGIN SELECT RAISE(ABORT,'queue unavailable'); END")
+        .execute(&ctx.db.0).await.unwrap();
+    assert!(matches!(post("hello").await, Err(ApiError::Internal)));
+    let count = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM messages WHERE client_message_id IS NOT NULL",
+        )
+        .fetch_one(&ctx.db.0)
+    };
+    assert_eq!(count().await.unwrap(), 0);
+    sqlx::query("DROP TRIGGER reject_push")
+        .execute(&ctx.db.0)
+        .await
+        .unwrap();
+    let (a, b) = tokio::join!(post("hello"), post("hello"));
+    let first = actix_web::body::to_bytes(a.unwrap().into_body())
+        .await
+        .unwrap();
+    let second = actix_web::body::to_bytes(b.unwrap().into_body())
+        .await
+        .unwrap();
+    assert_eq!(first, second);
+    assert_eq!(count().await.unwrap(), 1);
+    let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM push_events")
+        .fetch_one(&ctx.db.0)
+        .await
+        .unwrap();
+    assert_eq!(events, 1);
+    assert!(matches!(post("changed").await, Err(ApiError::Conflict(_))));
+}

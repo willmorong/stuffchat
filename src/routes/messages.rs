@@ -744,6 +744,7 @@ pub async fn get_message_preview(
 
 #[derive(Deserialize)]
 pub struct PostMessageReq {
+    pub client_message_id: Option<uuid::Uuid>,
     pub content: Option<String>,
     pub file_id: Option<String>,
     pub replying_to: Option<String>,
@@ -759,31 +760,6 @@ pub async fn post_message(
 ) -> Result<HttpResponse, ApiError> {
     permissions::require_permission(&db, &user.user_id, PERM_POST_MESSAGES).await?;
     let channel_id = path.into_inner();
-    let m =
-        sqlx::query("SELECT can_write FROM channel_members WHERE channel_id = ? AND user_id = ?")
-            .bind(&channel_id)
-            .bind(&user.user_id)
-            .fetch_optional(&db.0)
-            .await?;
-    let m = m.ok_or(ApiError::Forbidden)?;
-    if m.get::<i64, _>("can_write") == 0 {
-        return Err(ApiError::Forbidden);
-    }
-    let channel_row =
-        sqlx::query("SELECT name, is_voice FROM channels WHERE id = ? AND deleted_at IS NULL")
-            .bind(&channel_id)
-            .fetch_optional(&db.0)
-            .await?;
-    let channel_row = channel_row.ok_or(ApiError::NotFound)?;
-    let channel_name: String = channel_row.get("name");
-    let is_voice = channel_row.get::<i64, _>("is_voice") != 0;
-    let user_row = sqlx::query("SELECT username FROM users WHERE id = ?")
-        .bind(&user.user_id)
-        .fetch_optional(&db.0)
-        .await?;
-    let user_row = user_row.ok_or(ApiError::Unauthorized)?;
-    let actor_username: String = user_row.get("username");
-
     if body
         .content
         .as_deref()
@@ -796,34 +772,116 @@ pub async fn post_message(
         ));
     }
 
-    // Resolve original filename for broadcast (if a file is attached)
-    let (file_url, filename, file_size, file_mime) = if let Some(fid) = &body.file_id {
-        let row =
-            sqlx::query("SELECT original_name, size_bytes, mime_type FROM files WHERE id = ?")
-                .bind(fid)
-                .fetch_optional(&db.0)
-                .await?;
-        if let Some(r) = row {
-            let original: String = r.get("original_name");
-            let size: i64 = r.get("size_bytes");
-            (
-                Some(format!("/files/{}/{}", fid, original)),
-                Some(original),
-                Some(size),
-                r.get::<Option<String>, _>("mime_type"),
-            )
-        } else {
-            (None, None, None, None)
-        }
+    // Never hold the SQLite writer while waiting for the chat actor.
+    let active = if push_runtime.is_some() {
+        chat.send(GetChannelActiveUsers {
+            channel_id: channel_id.clone(),
+            include_voice: false,
+        })
+        .await
+        .map_err(|_| ApiError::Internal)?
+        .map_err(|_| ApiError::Internal)?
+        .into_iter()
+        .collect::<std::collections::HashSet<_>>()
     } else {
-        (None, None, None, None)
+        Default::default()
     };
-
+    let client_id = body.client_message_id.map(|id| id.to_string());
+    let request_hash = client_id.as_ref().map(|_| {
+        use sha2::Digest;
+        let fields = (&body.content, &body.file_id, &body.replying_to);
+        sha2::Sha256::digest(serde_json::to_vec(&fields).expect("string tuple")).to_vec()
+    });
+    let mut tx = db.0.begin_with("BEGIN IMMEDIATE").await?;
+    let metadata = sqlx::query(
+        "SELECT c.name, c.is_voice, c.deleted_at IS NOT NULL AS deleted, u.username,
+                f.original_name, f.size_bytes, f.mime_type, m.id AS previous_id, m.request_hash
+         FROM channel_members cm
+         JOIN channels c ON c.id = cm.channel_id
+         JOIN users u ON u.id = cm.user_id
+         LEFT JOIN files f ON f.id = ?
+         LEFT JOIN messages m ON m.channel_id = cm.channel_id AND m.user_id = cm.user_id
+             AND m.client_message_id = ?
+         WHERE cm.channel_id = ? AND cm.user_id = ? AND cm.can_write = 1",
+    )
+    .bind(&body.file_id)
+    .bind(&client_id)
+    .bind(&channel_id)
+    .bind(&user.user_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(ApiError::Forbidden)?;
+    if metadata.get::<bool, _>("deleted") {
+        return Err(ApiError::NotFound);
+    }
+    if let Some(id) = metadata.get::<Option<String>, _>("previous_id") {
+        if metadata.get::<Option<Vec<u8>>, _>("request_hash") != request_hash {
+            return Err(ApiError::Conflict(
+                "client_message_id already used for another message".into(),
+            ));
+        }
+        tx.commit().await?;
+        return Ok(HttpResponse::Ok().json(serde_json::json!({ "id": id })));
+    }
+    let filename: Option<String> = metadata.get("original_name");
+    if body.file_id.is_some() && filename.is_none() {
+        return Err(ApiError::NotFound);
+    }
+    let file_url = body
+        .file_id
+        .as_ref()
+        .zip(filename.as_ref())
+        .map(|(id, name)| format!("/files/{id}/{name}"));
+    let file_size: Option<i64> = metadata.get("size_bytes");
+    let file_mime: Option<String> = metadata.get("mime_type");
     let id = uuid::Uuid::new_v4().to_string();
     let now = Utc::now();
-    sqlx::query("INSERT INTO messages(id, channel_id, user_id, content, file_id, created_at, replying_to) VALUES (?, ?, ?, ?, ?, ?, ?)")
-        .bind(&id).bind(&channel_id).bind(&user.user_id).bind(&body.content).bind(&body.file_id).bind(now).bind(&body.replying_to)
-        .execute(&db.0).await?;
+    sqlx::query("INSERT INTO messages(id, channel_id, user_id, content, file_id, created_at, replying_to, client_message_id, request_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+        .bind(&id).bind(&channel_id).bind(&user.user_id).bind(&body.content).bind(&body.file_id)
+        .bind(now).bind(&body.replying_to).bind(client_id).bind(request_hash)
+        .execute(&mut *tx).await?;
+
+    let member_ids = sqlx::query_scalar::<_,String>(
+        "SELECT user_id FROM channel_members WHERE channel_id = ? AND can_read = 1 AND user_id != ?")
+        .bind(&channel_id).bind(&user.user_id).fetch_all(&mut *tx).await?;
+    let mut queued = false;
+    if push_runtime.is_some() {
+        let recipients: Vec<_> = member_ids
+            .iter()
+            .filter(|uid| !active.contains(*uid))
+            .cloned()
+            .collect();
+        if !recipients.is_empty() {
+            let mut preview = build_content_preview(body.content.as_deref());
+            if preview.is_empty() && body.file_id.is_some() {
+                preview = "Sent an attachment".into();
+            }
+            PushRelayRuntime::queue_message(
+                &mut tx,
+                PushChannelInfo {
+                    id: channel_id.clone(),
+                    name: metadata.get("name"),
+                    is_voice: metadata.get("is_voice"),
+                },
+                PushActorInfo {
+                    id: user.user_id.clone(),
+                    username: metadata.get("username"),
+                },
+                PushMessageInfo {
+                    id: id.clone(),
+                    preview,
+                },
+                recipients,
+                now,
+            )
+            .await?;
+            queued = true;
+        }
+    }
+    tx.commit().await?;
+    if let Some(runtime) = push_runtime.as_ref().as_ref().filter(|_| queued) {
+        runtime.wake_worker();
+    }
 
     // Broadcast to WS
     let payload = serde_json::json!({
@@ -847,78 +905,12 @@ pub async fn post_message(
     });
 
     // Notify other members (skipping those in the channel room)
-    let member_rows = sqlx::query("SELECT user_id FROM channel_members WHERE channel_id = ?")
-        .bind(&channel_id)
-        .fetch_all(&db.0)
-        .await?;
-    let member_ids: Vec<String> = member_rows
-        .into_iter()
-        .map(|r| r.get("user_id"))
-        .filter(|uid| uid != &user.user_id)
-        .collect();
-
     if !member_ids.is_empty() {
         chat.do_send(crate::ws::server::NotifyUsers {
-            user_ids: member_ids.clone(),
-            payload: payload.clone(),
-            skip_channel: Some(channel_id.clone()),
+            user_ids: member_ids,
+            payload,
+            skip_channel: Some(channel_id),
         });
-    }
-
-    if let Some(push_runtime) = push_runtime.get_ref().as_ref() {
-        let active_user_ids = chat
-            .send(GetChannelActiveUsers {
-                channel_id: channel_id.clone(),
-                include_voice: false,
-            })
-            .await
-            .map_err(|_| ApiError::Internal)?
-            .map_err(|_| ApiError::Internal)?;
-        let active_user_ids: std::collections::HashSet<String> =
-            active_user_ids.into_iter().collect();
-        let recipient_user_ids: Vec<String> = member_ids
-            .into_iter()
-            .filter(|user_id| !active_user_ids.contains(user_id))
-            .collect();
-        if !recipient_user_ids.is_empty() {
-            let preview = {
-                let text = build_content_preview(body.content.as_deref());
-                if !text.is_empty() {
-                    text
-                } else if body.file_id.is_some() {
-                    "Sent an attachment".to_string()
-                } else {
-                    String::new()
-                }
-            };
-            if let Err(err) = push_runtime
-                .enqueue_message_event(
-                    PushChannelInfo {
-                        id: channel_id.clone(),
-                        name: channel_name,
-                        is_voice,
-                    },
-                    PushActorInfo {
-                        id: user.user_id.clone(),
-                        username: actor_username,
-                    },
-                    PushMessageInfo {
-                        id: id.clone(),
-                        preview,
-                    },
-                    recipient_user_ids,
-                    now,
-                )
-                .await
-            {
-                log::error!(
-                    "failed to enqueue message push: message_id={} channel_id={} error={}",
-                    id,
-                    channel_id,
-                    err
-                );
-            }
-        }
     }
 
     Ok(HttpResponse::Ok().json(serde_json::json!({ "id": id })))
