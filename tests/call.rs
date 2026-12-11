@@ -26,7 +26,10 @@ impl MiniWsClient {
              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
              Sec-WebSocket-Version: 13\r\n\r\n"
         );
-        stream.write_all(req.as_bytes()).await.expect("write upgrade");
+        stream
+            .write_all(req.as_bytes())
+            .await
+            .expect("write upgrade");
 
         let mut buf = Vec::new();
         let mut byte = [0u8; 1];
@@ -176,7 +179,9 @@ async fn call_config_requires_auth_and_returns_default_ice_servers() {
     )
     .await;
 
-    let unauth_req = test::TestRequest::get().uri("/api/call/config").to_request();
+    let unauth_req = test::TestRequest::get()
+        .uri("/api/call/config")
+        .to_request();
     let unauth_resp = test::call_service(&app, unauth_req).await;
     assert_eq!(unauth_resp.status(), 401);
 
@@ -458,6 +463,72 @@ async fn websocket_reauth_session_scoped_leave_and_validated_signaling() {
     assert_eq!(left_2["user_id"], "alice");
     assert_eq!(left_2["session_id"], alice_2_sid);
     assert_eq!(left_2["user_still_in_call"], false);
+
+    // A leave sent before the join lookup finishes must still take effect.
+    alice_1
+        .send_json(json!({"type":"leave","channel_id":"text-room"}))
+        .await;
+    alice_1
+        .send_json(json!({"type":"join","channel_id":"text-room"}))
+        .await;
+    alice_1
+        .send_json(json!({"type":"leave","channel_id":"text-room"}))
+        .await;
+    alice_1
+        .send_json(json!({"type":"reauth","token":alice_token}))
+        .await;
+    alice_1.recv_type("reauth_ok").await;
+    let active = ctx
+        .chat_server
+        .send(stuffchat::ws::server::GetChannelActiveUsers {
+            channel_id: "text-room".into(),
+            include_voice: false,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(active.is_empty());
+
+    alice_1
+        .send_json(json!({"type":"join","channel_id":"text-room"}))
+        .await;
+    alice_1
+        .send_json(json!({"type":"reauth","token":alice_token}))
+        .await;
+    alice_1.recv_type("reauth_ok").await;
+    drop(alice_1);
+    let status = || {
+        sqlx::query_scalar::<_, String>("SELECT status FROM presence WHERE user_id='alice'")
+            .fetch_one(&ctx.db.0)
+    };
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let active = ctx
+                .chat_server
+                .send(stuffchat::ws::server::GetChannelActiveUsers {
+                    channel_id: "text-room".into(),
+                    include_voice: false,
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            if !active.contains(&"alice".to_string()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(status().await.unwrap(), "online");
+    drop(alice_2);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while status().await.unwrap() != "offline" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
 
     handle.stop(false).await;
     let _ = server_task.await;

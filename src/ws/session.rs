@@ -43,14 +43,6 @@ pub async fn ws_route(
             return Err(actix_web::error::ErrorUnauthorized("inactive session"));
         }
     }
-    let _ = sqlx::query(
-        "INSERT INTO presence(user_id, last_heartbeat, status, updated_at)
-         VALUES (?, ?, 'online', ?)
-         ON CONFLICT(user_id) DO UPDATE SET last_heartbeat = excluded.last_heartbeat, status = 'online', updated_at = excluded.updated_at"
-    )
-    .bind(&user_id).bind(Utc::now()).bind(Utc::now())
-    .execute(&db.0).await;
-
     let session_id = uuid::Uuid::new_v4().to_string();
     let session = WsSession {
         user_id,
@@ -117,6 +109,7 @@ impl Actor for WsSession {
         ctx.set_mailbox_capacity(128);
         log::info!("WsSession started: user_id={}", self.user_id);
         self.server.do_send(Connect {
+            db: self.db.clone(),
             user_id: self.user_id.clone(),
             session_id: self.session_id.clone(),
             addr: ctx.address(),
@@ -172,22 +165,6 @@ impl Actor for WsSession {
                 session_id: self.session_id.clone(),
             });
         }
-        // Set presence to offline on disconnect
-        let user_id = self.user_id.clone();
-        let db = self.db.clone();
-        ctx.spawn(
-            async move {
-                let _ = sqlx::query(
-                    "UPDATE presence SET status = 'offline', updated_at = ?, last_heartbeat = ? WHERE user_id = ?",
-                )
-                .bind(Utc::now())
-                .bind(Utc::now())
-                .bind(&user_id)
-                .execute(&db.0)
-                .await;
-            }
-            .into_actor(self),
-        );
     }
 }
 
@@ -382,31 +359,22 @@ impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for WsSession {
                         ClientEvent::Join { channel_id } => {
                             let db = self.db.clone();
                             let user_id = self.user_id.clone();
-                            let session_id = self.session_id.clone();
-                            let server = self.server.clone();
-                            let addr = ctx.address();
                             let cid = channel_id.clone();
-                            ctx.spawn(
-                                async move {
-                                    if can_read(&db, &user_id, &cid).await {
-                                        server.do_send(Join {
-                                            channel_id: cid,
-                                            addr,
-                                            user_id: user_id.clone(),
-                                            session_id: session_id.clone(),
-                                        });
-                                    } else {
-                                        log::warn!(
-                                            "User {} denied access to channel {}",
-                                            user_id,
-                                            cid
-                                        );
-                                    }
-                                }
-                                .into_actor(self),
+                            // Process a subsequent leave only after the join has resolved.
+                            ctx.wait(
+                                async move { can_read(&db, &user_id, &cid).await }
+                                    .into_actor(self)
+                                    .map(move |allowed, actor, ctx| {
+                                        if allowed && actor.joined.insert(channel_id.clone()) {
+                                            actor.server.do_send(Join {
+                                                channel_id,
+                                                addr: ctx.address(),
+                                                user_id: actor.user_id.clone(),
+                                                session_id: actor.session_id.clone(),
+                                            });
+                                        }
+                                    }),
                             );
-                            // Track channel subscription locally
-                            self.joined.insert(channel_id);
                         }
                         ClientEvent::Leave { channel_id } => {
                             if self.joined.remove(&channel_id) {

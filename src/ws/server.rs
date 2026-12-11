@@ -3,13 +3,31 @@ use crate::shareplay::SharePlayState;
 use actix::{Actor, AsyncContext, Context, Handler, Message};
 use std::collections::{HashMap, HashSet};
 
+type SessionAddr = actix::Addr<super::session::WsSession>;
+
+// Only the single close signal may bypass the bounded mailbox.
+fn deliver<M>(slow: &mut HashSet<SessionAddr>, addr: &SessionAddr, message: M)
+where
+    M: Message<Result = ()> + Send + 'static,
+    super::session::WsSession: Handler<M>,
+    actix_web_actors::ws::WebsocketContext<super::session::WsSession>:
+        actix::dev::ToEnvelope<super::session::WsSession, M>,
+{
+    if !slow.contains(addr) && matches!(addr.try_send(message), Err(actix::dev::SendError::Full(_)))
+    {
+        slow.insert(addr.clone());
+        addr.do_send::<super::session::CloseSlowSession>(super::session::CloseSlowSession);
+    }
+}
+
 pub struct ChatServer {
     rooms: HashMap<String, HashSet<actix::Addr<super::session::WsSession>>>,
     room_members: HashMap<String, HashSet<(String, String)>>, // channel_id -> set of (user_id, session_id)
     voice_participants: HashMap<String, HashSet<(String, String)>>, // channel_id -> set of (user_id, session_id)
     user_sessions: HashMap<String, HashMap<String, actix::Addr<super::session::WsSession>>>, // user_id -> { session_id -> addr }
     activities: crate::activities::ActivityManager,
-    slow_activity_sessions: HashSet<String>,
+    slow_sessions: HashSet<SessionAddr>,
+    presence_db: Option<crate::db::Db>,
     pub shareplay_states: HashMap<String, SharePlayState>,
     bridge_runtime: Option<crate::bridge::BridgeRuntime>,
     push_runtime: Option<PushRelayRuntime>,
@@ -26,7 +44,8 @@ impl ChatServer {
             voice_participants: HashMap::new(),
             user_sessions: HashMap::new(),
             activities: Default::default(),
-            slow_activity_sessions: HashSet::new(),
+            slow_sessions: HashSet::new(),
+            presence_db: None,
             shareplay_states: HashMap::new(),
             bridge_runtime,
             push_runtime,
@@ -46,6 +65,32 @@ impl Actor for ChatServer {
 }
 
 impl ChatServer {
+    fn update_presence(&self, user: String, status: &'static str) {
+        let Some(db) = self.presence_db.clone() else {
+            return;
+        };
+        // Timestamp at the transition so a delayed write cannot undo a reconnect.
+        let now = chrono::Utc::now();
+        actix::spawn(async move {
+            if let Err(err) = sqlx::query(
+                "INSERT INTO presence(user_id, last_heartbeat, status, updated_at)
+                 VALUES (?, ?, ?, ?)
+                 ON CONFLICT(user_id) DO UPDATE SET last_heartbeat = excluded.last_heartbeat,
+                    status = excluded.status, updated_at = excluded.updated_at
+                 WHERE excluded.updated_at > presence.updated_at",
+            )
+            .bind(user)
+            .bind(now)
+            .bind(status)
+            .bind(now)
+            .execute(&db.0)
+            .await
+            {
+                log::warn!("Failed to update WebSocket presence: {err}");
+            }
+        });
+    }
+
     fn active_user_ids_for_channel(&self, channel_id: &str, include_voice: bool) -> Vec<String> {
         let mut users = HashSet::new();
         if let Some(room_members) = self.room_members.get(channel_id) {
@@ -146,6 +191,7 @@ pub struct LeaveVoice {
 #[derive(Message)]
 #[rtype(result = "()")]
 pub struct Connect {
+    pub db: crate::db::Db,
     pub user_id: String,
     pub session_id: String,
     pub addr: actix::Addr<super::session::WsSession>,
@@ -277,10 +323,14 @@ impl Handler<Join> for ChatServer {
             // However, for signaling, it WILL need session IDs of others.
             // Let's include session IDs in room state too.
             let users_vec: Vec<(String, String)> = voice_users.iter().cloned().collect();
-            msg.addr.do_send(super::session::RoomState {
-                channel_id: msg.channel_id.clone(),
-                voice_users: users_vec,
-            });
+            deliver(
+                &mut self.slow_sessions,
+                &msg.addr,
+                super::session::RoomState {
+                    channel_id: msg.channel_id.clone(),
+                    voice_users: users_vec,
+                },
+            );
         }
 
         // Send SharePlay state if exists
@@ -291,7 +341,11 @@ impl Handler<Join> for ChatServer {
                 "state": state
             })
             .to_string();
-            msg.addr.do_send(super::session::ServerMsg { payload });
+            deliver(
+                &mut self.slow_sessions,
+                &msg.addr,
+                super::session::ServerMsg { payload },
+            );
         }
     }
 }
@@ -299,7 +353,10 @@ impl Handler<Leave> for ChatServer {
     type Result = ();
     fn handle(&mut self, msg: Leave, ctx: &mut Context<Self>) {
         if let Some(s) = self.rooms.get_mut(&msg.channel_id) {
-            s.retain(|a| a != &msg.addr);
+            s.remove(&msg.addr);
+            if s.is_empty() {
+                self.rooms.remove(&msg.channel_id);
+            }
         }
         if let Some(members) = self.room_members.get_mut(&msg.channel_id) {
             members.remove(&(msg.user_id.clone(), msg.session_id.clone()));
@@ -315,9 +372,13 @@ impl Handler<Broadcast> for ChatServer {
     fn handle(&mut self, msg: Broadcast, _: &mut Context<Self>) {
         if let Some(sessions) = self.rooms.get(&msg.channel_id) {
             for s in sessions {
-                s.do_send(super::session::ServerMsg {
-                    payload: msg.payload.clone(),
-                });
+                deliver(
+                    &mut self.slow_sessions,
+                    s,
+                    super::session::ServerMsg {
+                        payload: msg.payload.clone(),
+                    },
+                );
             }
         }
     }
@@ -347,10 +408,14 @@ impl Handler<JoinVoice> for ChatServer {
             .get(&msg.user_id)
             .and_then(|sessions| sessions.get(&msg.session_id))
         {
-            addr.do_send(super::session::RoomState {
-                channel_id: msg.channel_id.clone(),
-                voice_users: users_vec,
-            });
+            deliver(
+                &mut self.slow_sessions,
+                addr,
+                super::session::RoomState {
+                    channel_id: msg.channel_id.clone(),
+                    voice_users: users_vec,
+                },
+            );
         }
         let mut snapshot = self.activities.join(&msg.channel_id);
         snapshot["joined"] = serde_json::json!(true);
@@ -395,6 +460,10 @@ impl Handler<LeaveVoice> for ChatServer {
 impl Handler<Connect> for ChatServer {
     type Result = ();
     fn handle(&mut self, msg: Connect, _: &mut Context<Self>) {
+        self.presence_db.get_or_insert(msg.db);
+        if !self.user_sessions.contains_key(&msg.user_id) {
+            self.update_presence(msg.user_id.clone(), "online");
+        }
         self.user_sessions
             .entry(msg.user_id)
             .or_default()
@@ -405,15 +474,17 @@ impl Handler<Connect> for ChatServer {
 impl Handler<Disconnect> for ChatServer {
     type Result = ();
     fn handle(&mut self, msg: Disconnect, ctx: &mut Context<Self>) {
-        self.slow_activity_sessions.remove(&msg.session_id);
         let channels: Vec<_> = self.voice_participants.keys().cloned().collect();
         for channel in channels {
             self.remove_voice(&channel, &msg.user_id, &msg.session_id, ctx);
         }
         if let Some(sessions) = self.user_sessions.get_mut(&msg.user_id) {
-            sessions.remove(&msg.session_id);
+            if let Some(addr) = sessions.remove(&msg.session_id) {
+                self.slow_sessions.remove(&addr);
+            }
             if sessions.is_empty() {
                 self.user_sessions.remove(&msg.user_id);
+                self.update_presence(msg.user_id, "offline");
             }
         }
     }
@@ -433,15 +504,23 @@ impl Handler<DirectSignal> for ChatServer {
         if let Some(sessions) = self.user_sessions.get(&msg.to_user_id) {
             if let Some(sid) = msg.to_session_id {
                 if let Some(s) = sessions.get(&sid) {
-                    s.do_send(super::session::ServerMsg {
-                        payload: msg.payload,
-                    });
+                    deliver(
+                        &mut self.slow_sessions,
+                        s,
+                        super::session::ServerMsg {
+                            payload: msg.payload,
+                        },
+                    );
                 }
             } else {
                 for s in sessions.values() {
-                    s.do_send(super::session::ServerMsg {
-                        payload: msg.payload.clone(),
-                    });
+                    deliver(
+                        &mut self.slow_sessions,
+                        s,
+                        super::session::ServerMsg {
+                            payload: msg.payload.clone(),
+                        },
+                    );
                 }
             }
         }
@@ -468,7 +547,7 @@ impl Handler<CallSignal> for ChatServer {
             return;
         };
 
-        let send_to = |addr: &actix::Addr<super::session::WsSession>, target_sid: &str| {
+        let mut send_to = |addr: &actix::Addr<super::session::WsSession>, target_sid: &str| {
             let payload = serde_json::json!({
                 "type": "webrtc_signal",
                 "channel_id": msg.channel_id,
@@ -478,7 +557,11 @@ impl Handler<CallSignal> for ChatServer {
                 "data": msg.data,
             })
             .to_string();
-            addr.do_send(super::session::ServerMsg { payload });
+            deliver(
+                &mut self.slow_sessions,
+                addr,
+                super::session::ServerMsg { payload },
+            );
         };
 
         if let Some(sid) = msg.to_session_id {
@@ -516,9 +599,13 @@ impl Handler<NotifyUsers> for ChatServer {
                     if msg.skip_channel.is_some() && skip_addrs.contains(addr) {
                         continue;
                     }
-                    addr.do_send(super::session::ServerMsg {
-                        payload: msg.payload.clone(),
-                    });
+                    deliver(
+                        &mut self.slow_sessions,
+                        addr,
+                        super::session::ServerMsg {
+                            payload: msg.payload.clone(),
+                        },
+                    );
                 }
             }
         }
@@ -530,9 +617,13 @@ impl Handler<BroadcastAll> for ChatServer {
     fn handle(&mut self, msg: BroadcastAll, _: &mut Context<Self>) {
         for sessions in self.user_sessions.values() {
             for addr in sessions.values() {
-                addr.do_send(super::session::ServerMsg {
-                    payload: msg.payload.clone(),
-                });
+                deliver(
+                    &mut self.slow_sessions,
+                    addr,
+                    super::session::ServerMsg {
+                        payload: msg.payload.clone(),
+                    },
+                );
             }
         }
     }
@@ -843,17 +934,12 @@ impl ChatServer {
         }
     }
     fn send_activity_to(&mut self, user: &str, session: &str, value: serde_json::Value) {
-        if self.slow_activity_sessions.contains(session) {
-            return;
-        }
         if let Some(addr) = self.user_sessions.get(user).and_then(|s| s.get(session)) {
-            if addr
-                .try_send(super::session::ActivityMsg { value })
-                .is_err()
-            {
-                self.slow_activity_sessions.insert(session.into());
-                addr.do_send(super::session::CloseSlowSession);
-            }
+            deliver(
+                &mut self.slow_sessions,
+                addr,
+                super::session::ActivityMsg { value },
+            );
         }
     }
     fn send_activity(&mut self, channel: &str, value: serde_json::Value) {
