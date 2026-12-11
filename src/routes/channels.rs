@@ -89,36 +89,36 @@ pub async fn mark_read(
     let channel_id = path.into_inner();
     let now = Utc::now();
 
-    // Verify user is a member of this channel
-    let membership =
-        sqlx::query("SELECT can_read FROM channel_members WHERE channel_id = ? AND user_id = ?")
-            .bind(&channel_id)
-            .bind(&user.user_id)
-            .fetch_optional(&db.0)
-            .await?;
-    if membership.is_none() {
-        return Err(ApiError::Forbidden);
-    }
+    let mut tx = db.0.begin_with("BEGIN IMMEDIATE").await?;
+    let row = sqlx::query(
+        "SELECT m.created_at FROM channel_members cm
+         JOIN channels c ON c.id = cm.channel_id AND c.deleted_at IS NULL
+         LEFT JOIN messages m ON m.channel_id = cm.channel_id AND m.id = ? AND m.deleted_at IS NULL
+         WHERE cm.channel_id = ? AND cm.user_id = ? AND cm.can_read = 1",
+    )
+    .bind(&body.message_id)
+    .bind(&channel_id)
+    .bind(&user.user_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(ApiError::Forbidden)?;
+    let created_at = row
+        .get::<Option<String>, _>("created_at")
+        .ok_or(ApiError::NotFound)?;
 
-    // Get message created_at
-    let row = sqlx::query("SELECT created_at FROM messages WHERE id = ?")
-        .bind(&body.message_id)
-        .fetch_optional(&db.0)
-        .await?;
-
-    let created_at: chrono::DateTime<Utc> = match row {
-        Some(r) => r.get("created_at"),
-        None => now, // Fallback if message not found? Should effectively be "now"
-    };
-
+    // Use the same (created_at, id) order as message pagination.
     sqlx::query(
         "INSERT INTO channel_unread (channel_id, user_id, last_read_message_id, last_read_at, updated_at)
          VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT(channel_id, user_id) DO UPDATE SET last_read_message_id = ?, last_read_at = ?, updated_at = ?"
+         ON CONFLICT(channel_id, user_id) DO UPDATE SET
+            last_read_message_id = excluded.last_read_message_id,
+            last_read_at = excluded.last_read_at, updated_at = excluded.updated_at
+         WHERE last_read_at IS NULL OR (excluded.last_read_at, excluded.last_read_message_id)
+             > (last_read_at, COALESCE(last_read_message_id, ''))"
     )
     .bind(&channel_id).bind(&user.user_id).bind(&body.message_id).bind(created_at).bind(now)
-    .bind(&body.message_id).bind(created_at).bind(now)
-    .execute(&db.0).await?;
+    .execute(&mut *tx).await?;
+    tx.commit().await?;
 
     Ok(HttpResponse::Ok().finish())
 }

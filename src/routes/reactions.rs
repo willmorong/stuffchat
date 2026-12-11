@@ -36,27 +36,18 @@ pub async fn toggle_reaction(
         return Err(ApiError::Forbidden);
     }
 
-    // Check if reaction already exists
-    let existing = sqlx::query(
-        "SELECT 1 FROM message_reactions WHERE message_id = ? AND user_id = ? AND emoji = ?",
+    // Start with a write so concurrent toggles serialize before choosing a branch.
+    let mut tx = db.0.begin().await?;
+    let removed = sqlx::query(
+        "DELETE FROM message_reactions WHERE message_id = ? AND user_id = ? AND emoji = ?",
     )
     .bind(&message_id)
     .bind(&user.user_id)
     .bind(&emoji)
-    .fetch_optional(&db.0)
+    .execute(&mut *tx)
     .await?;
 
-    if existing.is_some() {
-        // Remove reaction
-        sqlx::query(
-            "DELETE FROM message_reactions WHERE message_id = ? AND user_id = ? AND emoji = ?",
-        )
-        .bind(&message_id)
-        .bind(&user.user_id)
-        .bind(&emoji)
-        .execute(&db.0)
-        .await?;
-    } else {
+    if removed.rows_affected() == 0 {
         // Add reaction
         let now = Utc::now();
         sqlx::query(
@@ -66,12 +57,13 @@ pub async fn toggle_reaction(
         .bind(&user.user_id)
         .bind(&emoji)
         .bind(now)
-        .execute(&db.0)
+        .execute(&mut *tx)
         .await?;
     }
 
     // Build updated reactions list for this message
-    let reactions = build_reactions(&db, &message_id).await?;
+    let reactions = build_reactions(&mut tx, &message_id).await?;
+    tx.commit().await?;
 
     // Broadcast to channel
     let payload = serde_json::json!({
@@ -116,17 +108,20 @@ pub async fn list_reactions(
         return Err(ApiError::Forbidden);
     }
 
-    let reactions = build_reactions(&db, &message_id).await?;
+    let reactions = build_reactions(&mut *db.0.acquire().await?, &message_id).await?;
     Ok(HttpResponse::Ok().json(reactions))
 }
 
 /// Build grouped reactions for a message: [{ emoji, users: [user_id, ...], count }]
-async fn build_reactions(db: &Db, message_id: &str) -> Result<Vec<serde_json::Value>, ApiError> {
+async fn build_reactions(
+    conn: &mut sqlx::SqliteConnection,
+    message_id: &str,
+) -> Result<Vec<serde_json::Value>, ApiError> {
     let rows = sqlx::query(
         "SELECT emoji, user_id FROM message_reactions WHERE message_id = ? ORDER BY created_at ASC",
     )
     .bind(message_id)
-    .fetch_all(&db.0)
+    .fetch_all(conn)
     .await?;
 
     // Group by emoji preserving insertion order
