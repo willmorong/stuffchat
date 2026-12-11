@@ -177,10 +177,10 @@ pub async fn change_password(
         .fetch_one(&db.0)
         .await?;
     let hash: String = row.get("password_hash");
-    if !auth::verify_password(&hash, &body.current_password) {
+    if !auth::verify_password(&hash, &body.current_password).await? {
         return Err(ApiError::Forbidden);
     }
-    let new_hash = auth::hash_password(&body.new_password)?;
+    let new_hash = auth::hash_password(&body.new_password).await?;
     let mut tx = db.0.begin().await?;
     sqlx::query("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?")
         .bind(new_hash)

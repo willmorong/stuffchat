@@ -52,7 +52,7 @@ pub async fn register(
         }
     }
 
-    let hash = auth::hash_password(&body.password)?;
+    let hash = auth::hash_password(&body.password).await?;
     let user_id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now();
 
@@ -135,7 +135,7 @@ pub async fn login(
     let user_id: String = row.get("id");
     let password_hash: String = row.get("password_hash");
 
-    if !auth::verify_password(&password_hash, &body.password) {
+    if !auth::verify_password(&password_hash, &body.password).await? {
         return Err(ApiError::Unauthorized);
     }
 

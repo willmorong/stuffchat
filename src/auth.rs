@@ -18,22 +18,45 @@ pub struct Claims {
     pub sid: Option<String>,
 }
 
-pub fn hash_password(plain: &str) -> Result<String, ApiError> {
-    let salt = SaltString::generate(&mut OsRng);
-    Ok(Argon2::default()
-        .hash_password(plain.as_bytes(), &salt)
-        .map_err(|_| ApiError::Internal)?
-        .to_string())
+// Bound Argon2 memory across all HTTP workers, even if a request is cancelled.
+async fn run_argon2<T: Send + 'static>(
+    job: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, ApiError> {
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let permit = SLOTS.acquire().await.map_err(|_| ApiError::Internal)?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        job()
+    })
+    .await
+    .map_err(|err| {
+        log::error!("Argon2 worker failed: {err}");
+        ApiError::Internal
+    })?
 }
 
-pub fn verify_password(hash: &str, plain: &str) -> bool {
-    let parsed = PasswordHash::new(hash);
-    if parsed.is_err() {
-        return false;
-    }
-    Argon2::default()
-        .verify_password(plain.as_bytes(), &parsed.unwrap())
-        .is_ok()
+pub async fn hash_password(plain: &str) -> Result<String, ApiError> {
+    let plain = plain.to_owned();
+    run_argon2(move || {
+        let salt = SaltString::generate(&mut OsRng);
+        Argon2::default()
+            .hash_password(plain.as_bytes(), &salt)
+            .map(|hash| hash.to_string())
+            .map_err(|_| ApiError::Internal)
+    })
+    .await
+}
+
+pub async fn verify_password(hash: &str, plain: &str) -> Result<bool, ApiError> {
+    let (hash, plain) = (hash.to_owned(), plain.to_owned());
+    run_argon2(move || {
+        Ok(PasswordHash::new(&hash).is_ok_and(|parsed| {
+            Argon2::default()
+                .verify_password(plain.as_bytes(), &parsed)
+                .is_ok()
+        }))
+    })
+    .await
 }
 
 pub fn create_access_token(user_id: &str, cfg: &Config) -> Result<String, ApiError> {
@@ -115,7 +138,7 @@ async fn create_refresh_token_in_family(
     family_id: Option<&str>,
 ) -> Result<(String, String), ApiError> {
     let token_raw = uuid::Uuid::new_v4().to_string() + &uuid::Uuid::new_v4().to_string();
-    let token_hash = hash_password(&token_raw)?;
+    let token_hash = hash_password(&token_raw).await?;
     let id = uuid::Uuid::new_v4().to_string();
     let family_id = family_id.unwrap_or(&id).to_string();
     let created_at = chrono::Utc::now();
@@ -155,11 +178,11 @@ pub async fn verify_and_rotate_refresh_token(
     if revoked_at.is_some() || chrono::Utc::now() > expires_at {
         return Err(ApiError::Unauthorized);
     }
-    if !verify_password(&token_hash, token_raw) {
+    if !verify_password(&token_hash, token_raw).await? {
         return Err(ApiError::Unauthorized);
     }
     let new_raw = uuid::Uuid::new_v4().to_string() + &uuid::Uuid::new_v4().to_string();
-    let new_hash = hash_password(&new_raw)?;
+    let new_hash = hash_password(&new_raw).await?;
     let new_id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now();
     let expires_at = now + chrono::Duration::days(30);

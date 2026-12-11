@@ -175,7 +175,7 @@ pub async fn set_user_password(
         return Err(ApiError::BadRequest("new password too short".into()));
     }
     let target_id = path.into_inner();
-    let new_hash = auth::hash_password(&body.new_password)?;
+    let new_hash = auth::hash_password(&body.new_password).await?;
     let mut tx = db.0.begin().await?;
     sqlx::query("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?")
         .bind(new_hash)
