@@ -85,7 +85,7 @@ pub async fn me(
     db: web::Data<Db>,
     user: super::super::auth::AuthUser,
 ) -> Result<HttpResponse, ApiError> {
-    let row = sqlx::query("SELECT u.id, u.username, u.email, u.avatar_file_id, u.created_at, u.updated_at, f.original_file_id FROM users u LEFT JOIN files f ON f.id = u.avatar_file_id WHERE u.id = ?")
+    let row = sqlx::query("SELECT u.id, u.username, u.email, u.avatar_file_id, u.is_bot, u.created_at, u.updated_at, f.original_file_id FROM users u LEFT JOIN files f ON f.id = u.avatar_file_id WHERE u.id = ?")
         .bind(&user.user_id)
         .fetch_optional(&db.0).await?;
     let row = row.ok_or(ApiError::NotFound)?;
@@ -116,6 +116,7 @@ pub async fn me(
         "email": row.get::<Option<String>,_>("email"),
         "avatar_file_id": row.get::<Option<String>,_>("avatar_file_id"),
         "avatar_has_original": row.get::<Option<String>,_>("original_file_id").is_some(),
+        "is_bot": row.get::<i64,_>("is_bot") != 0,
         "created_at": row.get::<chrono::DateTime<chrono::Utc>,_>("created_at"),
         "updated_at": row.get::<chrono::DateTime<chrono::Utc>,_>("updated_at"),
         "permissions": permissions,
@@ -224,19 +225,22 @@ pub struct UserPublic {
     id: String,
     username: String,
     avatar_file_id: Option<String>,
+    is_bot: bool,
 }
 
 // List all users (basic public info). Requires authentication.
 pub async fn list_users(db: web::Data<Db>, _user: AuthUser) -> Result<HttpResponse, ApiError> {
-    let rows = sqlx::query("SELECT id, username, avatar_file_id FROM users ORDER BY username ASC")
-        .fetch_all(&db.0)
-        .await?;
+    let rows =
+        sqlx::query("SELECT id, username, avatar_file_id, is_bot FROM users ORDER BY username ASC")
+            .fetch_all(&db.0)
+            .await?;
     let users: Vec<UserPublic> = rows
         .into_iter()
         .map(|r| UserPublic {
             id: r.get("id"),
             username: r.get("username"),
             avatar_file_id: r.get("avatar_file_id"),
+            is_bot: r.get::<i64, _>("is_bot") != 0,
         })
         .collect();
     Ok(HttpResponse::Ok().json(users))
@@ -249,7 +253,7 @@ pub async fn get_user(
     path: web::Path<String>,
 ) -> Result<HttpResponse, ApiError> {
     let user_id = path.into_inner();
-    let row = sqlx::query("SELECT id, username, avatar_file_id FROM users WHERE id = ?")
+    let row = sqlx::query("SELECT id, username, avatar_file_id, is_bot FROM users WHERE id = ?")
         .bind(&user_id)
         .fetch_optional(&db.0)
         .await?;
@@ -258,6 +262,7 @@ pub async fn get_user(
         id: row.get("id"),
         username: row.get("username"),
         avatar_file_id: row.get("avatar_file_id"),
+        is_bot: row.get::<i64, _>("is_bot") != 0,
     };
     Ok(HttpResponse::Ok().json(user))
 }

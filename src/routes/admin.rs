@@ -34,6 +34,7 @@ struct AdminUser {
     username: String,
     email: Option<String>,
     avatar_file_id: Option<String>,
+    is_bot: bool,
     created_at: chrono::DateTime<chrono::Utc>,
     updated_at: chrono::DateTime<chrono::Utc>,
     roles: Vec<UserRole>,
@@ -44,7 +45,7 @@ pub async fn list_users(db: web::Data<Db>, user: AuthUser) -> Result<HttpRespons
 
     let rows = sqlx::query(
         r#"
-        SELECT u.id, u.username, u.email, u.avatar_file_id, u.created_at, u.updated_at,
+        SELECT u.id, u.username, u.email, u.avatar_file_id, u.is_bot, u.created_at, u.updated_at,
                r.id as role_id, r.name as role_name
         FROM users u
         LEFT JOIN user_roles ur ON ur.user_id = u.id
@@ -64,6 +65,7 @@ pub async fn list_users(db: web::Data<Db>, user: AuthUser) -> Result<HttpRespons
             username: row.get("username"),
             email: row.get("email"),
             avatar_file_id: row.get("avatar_file_id"),
+            is_bot: row.get::<i64, _>("is_bot") != 0,
             created_at: row.get("created_at"),
             updated_at: row.get("updated_at"),
             roles: Vec::new(),
@@ -79,9 +81,124 @@ pub async fn list_users(db: web::Data<Db>, user: AuthUser) -> Result<HttpRespons
 }
 
 #[derive(Deserialize)]
+pub struct CreateBotReq {
+    pub username: String,
+    pub password: String,
+    pub email: Option<String>,
+}
+
+#[derive(Serialize)]
+struct BotCreatedResp {
+    id: String,
+    username: String,
+    email: Option<String>,
+    is_bot: bool,
+    created_at: chrono::DateTime<chrono::Utc>,
+}
+
+pub async fn create_bot(
+    db: web::Data<Db>,
+    user: AuthUser,
+    body: web::Json<CreateBotReq>,
+) -> Result<HttpResponse, ApiError> {
+    require_admin(&db, &user.user_id).await?;
+    let username = body.username.trim();
+    if username.len() < 3 {
+        return Err(ApiError::BadRequest(
+            "username must be at least 3 characters".into(),
+        ));
+    }
+    if body.password.len() < 8 {
+        return Err(ApiError::BadRequest(
+            "password must be at least 8 characters".into(),
+        ));
+    }
+    let email = body
+        .email
+        .as_deref()
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .map(str::to_owned);
+
+    let hash = auth::hash_password(&body.password).await?;
+    let bot_id = uuid::Uuid::new_v4().to_string();
+    let now = chrono::Utc::now();
+
+    let mut tx = db.0.begin().await?;
+    let res = sqlx::query(
+        "INSERT INTO users(id, username, email, password_hash, is_bot, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 1, ?, ?)",
+    )
+    .bind(&bot_id)
+    .bind(username)
+    .bind(&email)
+    .bind(&hash)
+    .bind(now)
+    .bind(now)
+    .execute(&mut *tx)
+    .await;
+
+    if let Err(e) = res {
+        if let sqlx::Error::Database(db_err) = &e {
+            if db_err.is_unique_violation() || db_err.message().contains("UNIQUE") {
+                return Err(ApiError::Conflict(
+                    "username or email already exists".into(),
+                ));
+            }
+        }
+        return Err(e.into());
+    }
+
+    sqlx::query(
+        "INSERT INTO channel_members(channel_id, user_id, can_read, can_write, can_manage)
+         SELECT id, ?, 1, 1, 0 FROM channels WHERE is_private = 0 AND deleted_at IS NULL",
+    )
+    .bind(&bot_id)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        "INSERT OR IGNORE INTO user_roles(user_id, role_id)
+         SELECT ?, id FROM roles WHERE name = 'member'",
+    )
+    .bind(&bot_id)
+    .execute(&mut *tx)
+    .await?;
+
+    admin_log::record_admin_log(
+        &mut *tx,
+        &user.user_id,
+        "user.bot_created",
+        &json!({
+            "target_user_id": bot_id,
+            "username": username,
+        }),
+    )
+    .await?;
+
+    tx.commit().await?;
+
+    log::info!(
+        "AdminAction: create_bot admin_id={} bot_id={} username={}",
+        user.user_id,
+        bot_id,
+        username
+    );
+
+    Ok(HttpResponse::Ok().json(BotCreatedResp {
+        id: bot_id,
+        username: username.to_string(),
+        email,
+        is_bot: true,
+        created_at: now,
+    }))
+}
+
+#[derive(Deserialize)]
 pub struct UpdateUserReq {
     pub username: Option<String>,
     pub email: Option<String>,
+    pub is_bot: Option<bool>,
 }
 
 pub async fn update_user(
@@ -99,13 +216,14 @@ pub async fn update_user(
     }
     let email = body.email.as_ref().map(|value| value.trim().to_string());
 
-    let existing = sqlx::query("SELECT username, email FROM users WHERE id = ?")
+    let existing = sqlx::query("SELECT username, email, is_bot FROM users WHERE id = ?")
         .bind(&target_id)
         .fetch_optional(&db.0)
         .await?;
     let existing = existing.ok_or(ApiError::NotFound)?;
     let current_username: String = existing.get("username");
     let current_email: Option<String> = existing.get("email");
+    let current_is_bot = existing.get::<i64, _>("is_bot") != 0;
 
     let mut changes = serde_json::Map::new();
     if let Some(value) = username
@@ -114,17 +232,32 @@ pub async fn update_user(
     {
         changes.insert("username".into(), json!(value));
     }
-    if email != current_email {
-        changes.insert("email".into(), json!(email));
+    if let Some(value) = email
+        .as_ref()
+        .filter(|value| Some(value.as_str()) != current_email.as_deref())
+    {
+        changes.insert("email".into(), json!(value));
+    }
+    if let Some(value) = body.is_bot.filter(|&value| value != current_is_bot) {
+        changes.insert("is_bot".into(), json!(value));
     }
 
-    sqlx::query("UPDATE users SET username = COALESCE(?, username), email = COALESCE(?, email), updated_at = ? WHERE id = ?")
-        .bind(&username)
-        .bind(&email)
-        .bind(chrono::Utc::now())
-        .bind(&target_id)
-        .execute(&db.0)
-        .await?;
+    let is_bot_int = body.is_bot.map(|b| if b { 1_i64 } else { 0_i64 });
+    sqlx::query(
+        "UPDATE users
+         SET username = COALESCE(?, username),
+             email = COALESCE(?, email),
+             is_bot = COALESCE(?, is_bot),
+             updated_at = ?
+         WHERE id = ?",
+    )
+    .bind(&username)
+    .bind(&email)
+    .bind(is_bot_int)
+    .bind(chrono::Utc::now())
+    .bind(&target_id)
+    .execute(&db.0)
+    .await?;
 
     if !changes.is_empty() {
         admin_log::record_admin_log(
@@ -149,11 +282,12 @@ pub async fn update_user(
     });
 
     log::info!(
-        "AdminAction: update_user admin_id={} target_id={} username={:?} email={:?}",
+        "AdminAction: update_user admin_id={} target_id={} username={:?} email={:?} is_bot={:?}",
         user.user_id,
         target_id,
         username,
-        email
+        email,
+        body.is_bot
     );
 
     Ok(HttpResponse::Ok().finish())

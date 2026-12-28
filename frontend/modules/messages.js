@@ -12,7 +12,477 @@ window.addEventListener('DOMContentLoaded', () => {
 import { connectWs } from './socket.js';
 import { $, el, absFileUrl, buildFileUrl, buildAvatarUrl, setIf, truncateId, presenceClass, localizeDate, replaceEmojisAndLinkify, isEmojiOnly, formatFileSize } from './utils.js';
 import { prefetchUsers } from './users.js';
-import { buildEmojiUrl } from './emojis.js';
+import { buildEmojiUrl, fetchEmojis } from './emojis.js';
+
+function isSafeHttpUrl(raw) {
+    try {
+        const u = new URL(raw);
+        return u.protocol === 'http:' || u.protocol === 'https:';
+    } catch {
+        return false;
+    }
+}
+
+function replaceEmojisOnly(text) {
+    if (!text) return [];
+    const emojiRegex = /:([a-z0-9_-]+):/g;
+    const parts = [];
+    let lastIndex = 0;
+    let match;
+    while ((match = emojiRegex.exec(text)) !== null) {
+        fetchEmojis();
+        const emojiName = match[1];
+        if (store.customEmojis.has(emojiName)) {
+            if (match.index > lastIndex) {
+                parts.push(text.slice(lastIndex, match.index));
+            }
+            parts.push(el('img', {
+                src: buildEmojiUrl(emojiName),
+                class: 'emoji-inline',
+                alt: `:${emojiName}:`,
+                title: `:${emojiName}:`
+            }));
+            lastIndex = match.index + match[0].length;
+        }
+    }
+    if (lastIndex < text.length) {
+        parts.push(text.slice(lastIndex));
+    }
+    return parts.length ? parts : [text];
+}
+
+function isWordChar(ch) {
+    return !!ch && /[A-Za-z0-9]/.test(ch);
+}
+
+function findClosingDelimiter(text, start, delim, requireWordBoundary) {
+    let idx = start;
+    while (idx < text.length) {
+        const pos = text.indexOf(delim, idx);
+        if (pos === -1) return -1;
+        // Skip escaped delimiters
+        if (pos > 0 && text[pos - 1] === '\\') {
+            idx = pos + delim.length;
+            continue;
+        }
+        // Closing delimiter cannot be preceded by whitespace
+        if (pos > start && !/\s/.test(text[pos - 1])) {
+            const after = text[pos + delim.length];
+            if (!requireWordBoundary || !isWordChar(after)) {
+                return pos;
+            }
+        }
+        idx = pos + 1;
+    }
+    return -1;
+}
+
+function matchMarkdownLink(text, start) {
+    if (text[start] !== '[') return null;
+    let depth = 0;
+    let labelEnd = -1;
+    for (let i = start + 1; i < text.length; i++) {
+        if (text[i] === '\\' && i + 1 < text.length) {
+            i++;
+            continue;
+        }
+        if (text[i] === '[') depth++;
+        else if (text[i] === ']') {
+            if (depth === 0) {
+                labelEnd = i;
+                break;
+            }
+            depth--;
+        }
+    }
+    if (labelEnd === -1 || text[labelEnd + 1] !== '(') return null;
+
+    let parenDepth = 0;
+    let urlEnd = -1;
+    for (let i = labelEnd + 2; i < text.length; i++) {
+        const ch = text[i];
+        if (/\s/.test(ch)) return null;
+        if (ch === '(') parenDepth++;
+        else if (ch === ')') {
+            if (parenDepth === 0) {
+                urlEnd = i;
+                break;
+            }
+            parenDepth--;
+        }
+    }
+    if (urlEnd === -1) return null;
+
+    const label = text.slice(start + 1, labelEnd);
+    const url = text.slice(labelEnd + 2, urlEnd);
+    if (!label || !url) return null;
+    return { label, url, end: urlEnd + 1 };
+}
+
+export function renderInlineMarkdown(text, depth = 0, opts = {}) {
+    if (!text) return [];
+    const nodes = [];
+    let plain = '';
+
+    const flushPlain = () => {
+        if (!plain) return;
+        const rendered = opts.inLink ? replaceEmojisOnly(plain) : replaceEmojisAndLinkify(plain);
+        nodes.push(...rendered);
+        plain = '';
+    };
+
+    let i = 0;
+    while (i < text.length) {
+        const ch = text[i];
+
+        // Backslash escape for basic Markdown characters
+        if (ch === '\\' && i + 1 < text.length && '*_`[]\\~'.includes(text[i + 1])) {
+            plain += text[i + 1];
+            i += 2;
+            continue;
+        }
+
+        // Inline code: `code`
+        if (ch === '`') {
+            let ticks = 1;
+            while (text[i + ticks] === '`') ticks++;
+            const fence = '`'.repeat(ticks);
+            const closeIdx = text.indexOf(fence, i + ticks);
+            if (closeIdx !== -1) {
+                let codeText = text.slice(i + ticks, closeIdx);
+                if (ticks > 1 && codeText.startsWith(' ') && codeText.endsWith(' ') && codeText.trim().length > 0) {
+                    codeText = codeText.slice(1, -1);
+                }
+                flushPlain();
+                nodes.push(el('code', { class: 'md-inline-code' }, codeText));
+                i = closeIdx + ticks;
+                continue;
+            }
+        }
+
+        // Markdown link: [label](https://...)
+        if (ch === '[' && !opts.inLink) {
+            const link = matchMarkdownLink(text, i);
+            if (link && isSafeHttpUrl(link.url)) {
+                flushPlain();
+                nodes.push(el('a', {
+                    href: link.url,
+                    target: '_blank',
+                    rel: 'noopener noreferrer'
+                }, renderInlineMarkdown(link.label, depth + 1, { ...opts, inLink: true })));
+                i = link.end;
+                continue;
+            }
+        }
+
+        // Strikethrough: ~~text~~
+        if (ch === '~' && depth < 4 && text.startsWith('~~', i) && text[i + 2] !== '~') {
+            if (i + 2 < text.length && !/\s/.test(text[i + 2])) {
+                const closeIdx = findClosingDelimiter(text, i + 2, '~~', false);
+                if (closeIdx !== -1) {
+                    const inner = text.slice(i + 2, closeIdx);
+                    flushPlain();
+                    nodes.push(el('del', {}, renderInlineMarkdown(inner, depth + 1, opts)));
+                    i = closeIdx + 2;
+                    continue;
+                }
+            }
+        }
+
+        // Bold & italic: ***, **, *, ___, __, _
+        if ((ch === '*' || ch === '_') && depth < 4) {
+            const requireWordBoundary = ch === '_';
+            const prevChar = i > 0 ? text[i - 1] : '';
+            if (!requireWordBoundary || !isWordChar(prevChar)) {
+                let matched = false;
+                for (const len of [3, 2, 1]) {
+                    const delim = ch.repeat(len);
+                    if (!text.startsWith(delim, i)) continue;
+                    // Avoid matching *** as ** when the next char is also the delimiter
+                    if (text[i + len] === ch) continue;
+                    // Opening delimiter cannot be followed by whitespace
+                    if (i + len >= text.length || /\s/.test(text[i + len])) continue;
+                    const closeIdx = findClosingDelimiter(text, i + len, delim, requireWordBoundary);
+                    if (closeIdx !== -1) {
+                        const inner = text.slice(i + len, closeIdx);
+                        flushPlain();
+                        const children = renderInlineMarkdown(inner, depth + 1, opts);
+                        if (len === 3) {
+                            nodes.push(el('strong', {}, el('em', {}, children)));
+                        } else if (len === 2) {
+                            nodes.push(el('strong', {}, children));
+                        } else {
+                            nodes.push(el('em', {}, children));
+                        }
+                        i = closeIdx + len;
+                        matched = true;
+                        break;
+                    }
+                }
+                if (matched) continue;
+            }
+        }
+
+        plain += ch;
+        i++;
+    }
+
+    flushPlain();
+    return nodes;
+}
+
+function splitTableRow(line) {
+    let trimmed = line.trim();
+    if (!trimmed.includes('|')) return null;
+    if (trimmed.startsWith('|')) trimmed = trimmed.slice(1);
+    if (trimmed.endsWith('|') && !trimmed.endsWith('\\|')) trimmed = trimmed.slice(0, -1);
+
+    const cells = [];
+    let current = '';
+    for (let i = 0; i < trimmed.length; i++) {
+        if (trimmed[i] === '\\' && trimmed[i + 1] === '|') {
+            current += '|';
+            i++;
+        } else if (trimmed[i] === '|') {
+            cells.push(current.trim());
+            current = '';
+        } else {
+            current += trimmed[i];
+        }
+    }
+    cells.push(current.trim());
+    return cells.length ? cells : null;
+}
+
+function parseTableSeparator(line, expectedCols) {
+    const cells = splitTableRow(line);
+    if (!cells || cells.length !== expectedCols) return null;
+    const alignments = [];
+    for (const cell of cells) {
+        if (!/^:?-{1,}:?$/.test(cell)) return null;
+        const left = cell.startsWith(':');
+        const right = cell.endsWith(':');
+        if (left && right) alignments.push('center');
+        else if (right) alignments.push('right');
+        else if (left) alignments.push('left');
+        else alignments.push(null);
+    }
+    return alignments;
+}
+
+function copyCodeToClipboard(codeText, btn) {
+    const showCopied = () => {
+        btn.classList.add('copied');
+        btn.title = 'Copied!';
+        btn.replaceChildren(el('i', { class: 'bi bi-check2' }));
+        setTimeout(() => {
+            btn.classList.remove('copied');
+            btn.title = 'Copy code';
+            btn.replaceChildren(el('i', { class: 'bi bi-clipboard' }));
+        }, 1500);
+    };
+
+    if (typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(codeText).then(showCopied).catch(() => {});
+    }
+}
+
+function matchListItem(line) {
+    const ul = line.match(/^([ \t]*)[-*+][ \t]+(.*)$/);
+    if (ul) {
+        return { tag: 'ul', indent: ul[1].replace(/\t/g, '  ').length, text: ul[2] };
+    }
+    const ol = line.match(/^([ \t]*)(\d+)\.[ \t]+(.*)$/);
+    if (ol) {
+        return { tag: 'ol', indent: ol[1].replace(/\t/g, '  ').length, text: ol[3], start: Number(ol[2]) };
+    }
+    return null;
+}
+
+function isHorizontalRule(line) {
+    return /^[ \t]*(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$/.test(line);
+}
+
+export function renderMarkdown(text, blockDepth = 0) {
+    if (!text) return [];
+    const lines = text.replace(/\r\n/g, '\n').split('\n');
+    const out = [];
+    let textBuffer = [];
+
+    const flushText = (beforeBlock = false) => {
+        if (beforeBlock && textBuffer.length && textBuffer[textBuffer.length - 1].trim() === '') {
+            textBuffer.pop();
+        }
+        if (!textBuffer.length) return;
+        textBuffer.forEach((line, idx) => {
+            if (idx > 0) out.push('\n');
+            out.push(...renderInlineMarkdown(line));
+        });
+        textBuffer = [];
+    };
+
+    const skipBlankAfterBlock = () => {
+        if (i < lines.length && lines[i].trim() === '') i++;
+    };
+
+    let i = 0;
+    while (i < lines.length) {
+        const line = lines[i];
+
+        // Fenced code block: ```lang ... ```
+        const fenceMatch = line.match(/^```([^\s`]*)\s*$/);
+        if (fenceMatch) {
+            flushText(true);
+            const lang = fenceMatch[1].replace(/[^a-zA-Z0-9_+-]/g, '');
+            const codeLines = [];
+            i++;
+            while (i < lines.length && !/^```\s*$/.test(lines[i])) {
+                codeLines.push(lines[i]);
+                i++;
+            }
+            if (i < lines.length && /^```\s*$/.test(lines[i])) i++;
+            const codeText = codeLines.join('\n');
+            const codeAttrs = lang ? { class: `language-${lang}` } : {};
+            const copyBtn = el('button', {
+                type: 'button',
+                class: 'md-codeblock-copy',
+                title: 'Copy code',
+                'aria-label': 'Copy code',
+                onclick: (e) => {
+                    e.stopPropagation();
+                    copyCodeToClipboard(codeText, copyBtn);
+                }
+            }, el('i', { class: 'bi bi-clipboard' }));
+            out.push(el('div', { class: 'md-codeblock-wrap' }, [
+                copyBtn,
+                el('pre', { class: 'md-codeblock' }, el('code', codeAttrs, codeText))
+            ]));
+            skipBlankAfterBlock();
+            continue;
+        }
+
+        // ATX heading: # H1 .. ###### H6 (requires space after # so #channel stays plain text)
+        const headingMatch = line.match(/^(#{1,6})[ \t]+(.+?)(?:[ \t]+#+[ \t]*)?$/);
+        if (headingMatch) {
+            flushText(true);
+            const level = headingMatch[1].length;
+            out.push(el(`h${level}`, { class: `md-heading md-h${level}` }, renderInlineMarkdown(headingMatch[2])));
+            i++;
+            skipBlankAfterBlock();
+            continue;
+        }
+
+        // GFM pipe table: header + separator + 0+ body rows
+        if (i + 1 < lines.length && line.includes('|') && lines[i + 1].includes('|')) {
+            const headerCells = splitTableRow(line);
+            const alignments = headerCells ? parseTableSeparator(lines[i + 1], headerCells.length) : null;
+            if (headerCells && alignments) {
+                flushText(true);
+                const colCount = headerCells.length;
+                const thead = el('thead', {}, el('tr', {}, headerCells.map((cell, idx) => {
+                    const attrs = alignments[idx] ? { style: `text-align:${alignments[idx]}` } : {};
+                    return el('th', attrs, renderInlineMarkdown(cell));
+                })));
+
+                i += 2;
+                const bodyRows = [];
+                while (i < lines.length && lines[i].trim() !== '' && lines[i].includes('|') && !/^```/.test(lines[i])) {
+                    const rowCells = splitTableRow(lines[i]);
+                    if (!rowCells) break;
+                    const tds = [];
+                    for (let c = 0; c < colCount; c++) {
+                        const attrs = alignments[c] ? { style: `text-align:${alignments[c]}` } : {};
+                        tds.push(el('td', attrs, renderInlineMarkdown(rowCells[c] ?? '')));
+                    }
+                    bodyRows.push(el('tr', {}, tds));
+                    i++;
+                }
+
+                const tableChildren = [thead];
+                if (bodyRows.length) tableChildren.push(el('tbody', {}, bodyRows));
+                out.push(el('div', { class: 'md-table-wrap' }, el('table', { class: 'md-table' }, tableChildren)));
+                skipBlankAfterBlock();
+                continue;
+            }
+        }
+
+        // Horizontal rule: ---, ***, ___
+        if (isHorizontalRule(line)) {
+            flushText(true);
+            out.push(el('hr', { class: 'md-hr' }));
+            i++;
+            skipBlankAfterBlock();
+            continue;
+        }
+
+        // Blockquote: > ...
+        if (/^>[ \t]?/.test(line) && blockDepth < 4) {
+            flushText(true);
+            const quoteLines = [];
+            while (i < lines.length && /^>[ \t]?/.test(lines[i])) {
+                quoteLines.push(lines[i].replace(/^>[ \t]?/, ''));
+                i++;
+            }
+            out.push(el('blockquote', { class: 'md-blockquote' }, renderMarkdown(quoteLines.join('\n'), blockDepth + 1)));
+            skipBlankAfterBlock();
+            continue;
+        }
+
+        // Bullet or numbered list (supports nested sub-lists)
+        const firstItem = matchListItem(line);
+        if (firstItem) {
+            flushText(true);
+            const rootAttrs = { class: 'md-list' };
+            if (firstItem.tag === 'ol' && firstItem.start && firstItem.start !== 1) {
+                rootAttrs.start = String(firstItem.start);
+            }
+            const rootList = el(firstItem.tag, rootAttrs);
+            const stack = [{ indent: firstItem.indent, tag: firstItem.tag, listEl: rootList, lastLi: null }];
+
+            while (i < lines.length) {
+                if (isHorizontalRule(lines[i])) break;
+                const item = matchListItem(lines[i]);
+                if (!item) break;
+
+                // Top-level switch between unordered and ordered ends this list
+                if (item.indent <= stack[0].indent && item.tag !== stack[0].tag) break;
+
+                while (stack.length > 1 && item.indent < stack[stack.length - 1].indent) {
+                    stack.pop();
+                }
+
+                let top = stack[stack.length - 1];
+                if (item.indent > top.indent && top.lastLi) {
+                    const nestedAttrs = { class: 'md-list' };
+                    if (item.tag === 'ol' && item.start && item.start !== 1) {
+                        nestedAttrs.start = String(item.start);
+                    }
+                    const nestedList = el(item.tag, nestedAttrs);
+                    top.lastLi.appendChild(nestedList);
+                    top = { indent: item.indent, tag: item.tag, listEl: nestedList, lastLi: null };
+                    stack.push(top);
+                } else if (item.tag !== top.tag) {
+                    break;
+                }
+
+                const li = el('li', {}, renderInlineMarkdown(item.text));
+                top.listEl.appendChild(li);
+                top.lastLi = li;
+                i++;
+            }
+
+            out.push(rootList);
+            skipBlankAfterBlock();
+            continue;
+        }
+
+        textBuffer.push(line);
+        i++;
+    }
+
+    flushText();
+    return out;
+}
 
 // Common unicode emojis for the reaction picker
 const REACTION_EMOJIS = [
@@ -421,11 +891,12 @@ export function renderMessageItem(m) {
     const createdAt = m.created_at || new Date().toISOString();
     const meta = el('div', { class: 'meta' }, [
         el('strong', {}, own ? (store.user?.username || 'me') : (user?.username || truncateId(m.user_id))),
+        user?.is_bot ? el('span', { class: 'bot-badge' }, 'BOT') : null,
         el('span', { class: 'msg-timestamp', 'data-created-at': createdAt }, localizeDate(createdAt)),
         m.edited_at ? el('span', { class: 'pill' }, 'edited') : null
     ]);
     const jumbo = isEmojiOnly(m.content);
-    const content = el('div', { class: jumbo ? 'content jumbo' : 'content' }, replaceEmojisAndLinkify(m.content));
+    const content = el('div', { class: jumbo ? 'content jumbo' : 'content' }, jumbo ? replaceEmojisAndLinkify(m.content) : renderMarkdown(m.content));
     const hasAttach = !!(m.file_url || m.file_id);
     const attach = hasAttach ? renderAttachment(m) : null;
     const reactionsRow = renderReactions(m);

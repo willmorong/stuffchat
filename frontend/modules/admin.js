@@ -110,6 +110,7 @@ function renderSelectedUser() {
 
     $('#adminUsername').value = user?.username || '';
     $('#adminEmail').value = user?.email || '';
+    $('#adminIsBot').checked = !!user?.is_bot;
     $('#adminNewPassword').value = '';
     $('#adminAvatarFile').value = '';
     setPasswordStatus('');
@@ -180,6 +181,8 @@ function formatAdminLogInfo(entry) {
     switch (entry.action_type) {
         case 'user.updated':
             return `target=${info.target_user_id || 'unknown'} changes=${changes || '{}'}`;
+        case 'user.bot_created':
+            return `target=${info.target_user_id || 'unknown'} username=${info.username || 'unknown'}`;
         case 'user.password_set':
             return `target=${info.target_user_id || 'unknown'}`;
         case 'user.avatar_updated':
@@ -257,12 +260,14 @@ async function saveUserInfo() {
     if (!userId) return;
     const username = $('#adminUsername').value.trim();
     const email = $('#adminEmail').value.trim();
+    const is_bot = !!$('#adminIsBot')?.checked;
     try {
         await apiFetch(`/api/admin/users/${encodeURIComponent(userId)}`, {
             method: 'PATCH',
             body: JSON.stringify({
                 username: username || null,
                 email: email || null,
+                is_bot,
             })
         });
         await loadAdminData();

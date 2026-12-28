@@ -49,17 +49,18 @@ All endpoints below require `Authorization: Bearer <access_token>` header.
   - Users without roles are assigned `member`.
 - Running with `--admin <identifier>` applies/ensures the `admin` role and grants it to the matching user (`id`, `username`, or `email`), enabling admin access.
 ### Users
-- `GET /api/users`: List all users (public info).
-- `GET /api/users/me`: Get current user profile (includes roles).
+- `GET /api/users`: List all users (public info, includes `is_bot`).
+- `GET /api/users/me`: Get current user profile (includes `is_bot` and roles).
 - `PATCH /api/users/me`: Update profile. Body: `{ "username": "...", "email": "..." }`
 - `PUT /api/users/me/password`: Change password. Body: `{ "current_password": "...", "new_password": "..." }`
 - `PUT /api/users/me/avatar`: Upload avatar (multipart form data).
-- `GET /api/users/{id}`: Get user by ID.
+- `GET /api/users/{id}`: Get user by ID (includes `is_bot`).
 - `GET /api/users/{id}/avatar`: Get user avatar (redirects to file).
 
 ## Admin
-- `GET /api/admin/users`: List all users with roles (`PERM_ADMIN_ALL`).
-- `PATCH /api/admin/users/{id}`: Update user username/email. Body: `{ "username": "...", "email": "..." }` (`PERM_ADMIN_ALL`).
+- `GET /api/admin/users`: List all users with roles and `is_bot` (`PERM_ADMIN_ALL`).
+- `POST /api/admin/bots`: Create a bot account with `is_bot = true`, joining public channels and assigning the `member` role (bypasses `invite_only`). Body: `{ "username": "...", "password": "...", "email": "..." (opt) }` (`PERM_ADMIN_ALL`).
+- `PATCH /api/admin/users/{id}`: Update user username, email, and/or `is_bot`. Body: `{ "username": "...", "email": "...", "is_bot": bool }` (`PERM_ADMIN_ALL`).
 - `PUT /api/admin/users/{id}/password`: Set user password. Body: `{ "new_password": "..." }` (`PERM_ADMIN_ALL`).
 - `PUT /api/admin/users/{id}/avatar`: Upload avatar for user (multipart form data) (`PERM_ADMIN_ALL`).
 - `PUT /api/admin/users/{id}/roles`: Replace user roles. Body: `{ "role_ids": ["..."] }` (`PERM_ADMIN_ALL`).
