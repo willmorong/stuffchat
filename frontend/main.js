@@ -13,7 +13,9 @@ import {
 import {
     sendMessage, enableComposer, loadOlder,
     showAttachmentPreview,
-    hideAttachmentPreview
+    hideAttachmentPreview,
+    initCommandAutocomplete,
+    handleCommandKeydown
 } from './modules/messages.js';
 import {
     startCall, leaveCall, startScreenShare, stopScreenShare,
@@ -137,7 +139,9 @@ function bindUI() {
 
     // Messages
     $('#btnSend').addEventListener('click', sendMessage);
+    initCommandAutocomplete();
     $('#msgInput').addEventListener('keydown', e => {
+        if (handleCommandKeydown(e)) return;
         if (e.key === 'Enter' && !e.shiftKey) {
             e.preventDefault();
             sendMessage();

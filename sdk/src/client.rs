@@ -1,8 +1,9 @@
 use crate::auth::AuthManager;
 use crate::error::{Error, Result};
 use crate::models::{
-    Channel, ChannelMember, Me, Message, MessageIdResponse, PresenceStatus, Reaction,
-    SearchResponse, SendMessageRequest, ToggleReactionResponse, UploadResponse, User, UserPresence,
+    BotCommand, Channel, ChannelCommand, ChannelMember, Me, Message, MessageIdResponse,
+    PresenceStatus, Reaction, RegisterCommandsResponse, SearchResponse, SendMessageRequest,
+    ToggleReactionResponse, UploadResponse, User, UserPresence,
 };
 use reqwest::{RequestBuilder, Response, StatusCode, multipart};
 use serde::de::DeserializeOwned;
@@ -315,6 +316,28 @@ impl Client {
         }
         let resp = self.send_authed(|http| http.get(url.clone())).await?;
         Ok(resp.json().await?)
+    }
+
+    /// Declaratively replace this bot's registered slash commands so clients can recommend them.
+    pub async fn register_commands(&self, commands: &[BotCommand]) -> Result<Vec<BotCommand>> {
+        let url = self.endpoint("api/bots/commands")?;
+        let body = json!({ "commands": commands });
+        let resp = self
+            .send_authed(|http| http.put(url.clone()).json(&body))
+            .await?;
+        let parsed: RegisterCommandsResponse = resp.json().await?;
+        Ok(parsed.commands)
+    }
+
+    /// List all registered bot commands across the server.
+    pub async fn list_bot_commands(&self) -> Result<Vec<ChannelCommand>> {
+        self.get_json("api/bots/commands").await
+    }
+
+    /// List registered slash commands for bots that are members of `channel_id`.
+    pub async fn list_channel_commands(&self, channel_id: &str) -> Result<Vec<ChannelCommand>> {
+        let path = format!("api/channels/{}/commands", urlencoding::encode(channel_id));
+        self.get_json(&path).await
     }
 }
 

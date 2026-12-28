@@ -56,6 +56,8 @@ export const store = {
     pendingReplyTo: null,
     // Custom Emojis: name -> { name, created_at, created_by }
     customEmojis: new Map(),
+    // Registered bot slash commands per channel: channelId -> [{ name, description, usage, bot_user_id, bot_username }]
+    channelCommands: new Map(),
     // Clock sync: offset = serverTime - clientTime (positive means server is ahead)
     timeOffset: 0,
     // Search modal state

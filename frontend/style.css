@@ -2409,6 +2409,86 @@ body[data-theme="rain"] .msg.highlight,
     display: none;
 }
 
+.command-popup {
+    position: absolute;
+    bottom: calc(100% + 12px);
+    left: 0;
+    right: 0;
+    max-width: 520px;
+    max-height: 280px;
+    overflow-y: auto;
+    z-index: 1000;
+    padding: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    border-radius: var(--small-radius);
+    background: var(--bg2);
+    background: color-mix(in srgb, var(--bg2) 88%, var(--glass-strong));
+}
+
+.command-popup.hidden {
+    display: none;
+}
+
+.command-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    cursor: pointer;
+    border: 1px solid transparent;
+}
+
+.command-item:hover,
+.command-item.active {
+    background: var(--glass-strong);
+    border-color: var(--border);
+}
+
+.command-info {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+}
+
+.command-header {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+    flex-wrap: wrap;
+}
+
+.command-name {
+    font-weight: 700;
+    color: var(--text);
+}
+
+.command-usage {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    font-size: 0.85em;
+    color: var(--accent-2);
+}
+
+.command-desc {
+    font-size: 12px;
+    color: var(--text-dim);
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.command-bot {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    color: var(--text-dim);
+    flex-shrink: 0;
+}
+
 .emoji-picker .picker-item {
     width: 40px;
     height: 40px;

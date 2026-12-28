@@ -1,4 +1,4 @@
-use stuffchat_bot::{Bot, Client, Context, EventHandler, Message, async_trait};
+use stuffchat_bot::{Bot, BotCommand, Client, Context, EventHandler, Message, async_trait};
 
 struct EchoBot;
 
@@ -13,26 +13,34 @@ impl EventHandler for EchoBot {
     }
 
     async fn on_message(&self, ctx: &Context, msg: Message) {
-        let Some(content) = msg.content.as_deref() else {
+        let Some((cmd, args)) = msg.parse_command() else {
             return;
         };
 
-        if content == "!ping" {
-            let _ = ctx.send_typing(&msg.channel_id, true).await;
-            let _ = ctx.reply(&msg, "**Pong!** Ready for *Markdown*.").await;
-            let _ = ctx.send_typing(&msg.channel_id, false).await;
-        } else if content == "!table" {
-            let reply = "\
-| Feature | Status |
-| :--- | :---: |
-| Bold & *Italic* | **OK** |
-| `inline code` | **OK** |
-
-```rust
-println!(\"hello from stuffchat-bot\");
-```";
-            let _ = ctx.reply(&msg, reply).await;
+        let _ = ctx.send_typing(&msg.channel_id, true).await;
+        match cmd {
+            "help" => {
+                let reply = "\
+### Available Commands
+- `/help` — Show available commands
+- `/new` — Start a new conversation
+- `/model <name>` — Switch the active model";
+                let _ = ctx.reply(&msg, reply).await;
+            }
+            "new" => {
+                let _ = ctx.reply(&msg, "Started a **new** conversation.").await;
+            }
+            "model" => {
+                let reply = if args.is_empty() {
+                    "Usage: `/model <name>`".to_string()
+                } else {
+                    format!("Switched active model to `{args}`.")
+                };
+                let _ = ctx.reply(&msg, reply).await;
+            }
+            _ => {}
         }
+        let _ = ctx.send_typing(&msg.channel_id, false).await;
     }
 }
 
@@ -49,5 +57,11 @@ async fn main() -> stuffchat_bot::Result<()> {
     let me = client.me().await?;
     log::info!("Logged in as {} (is_bot={})", me.username, me.is_bot);
 
-    Bot::new(client).run(EchoBot).await
+    let commands = vec![
+        BotCommand::new("help", "Show available commands"),
+        BotCommand::new("new", "Start a new conversation"),
+        BotCommand::new("model", "Switch the active model").with_usage("<name>"),
+    ];
+
+    Bot::new(client).with_commands(commands).run(EchoBot).await
 }

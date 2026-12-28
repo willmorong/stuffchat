@@ -4,13 +4,28 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 
 function makeNode(tag) {
+    const classSet = new Set();
     return {
         tagName: tag.toUpperCase(),
-        className: '',
+        get className() { return [...classSet].join(' '); },
+        set className(val) {
+            classSet.clear();
+            String(val || '').split(/\s+/).filter(Boolean).forEach(c => classSet.add(c));
+        },
+        classList: {
+            add(...cls) { cls.forEach(c => classSet.add(c)); },
+            remove(...cls) { cls.forEach(c => classSet.delete(c)); },
+            contains(c) { return classSet.has(c); },
+        },
         attrs: {},
         style: { cssText: '' },
         children: [],
         listeners: {},
+        value: '',
+        selectionStart: 0,
+        selectionEnd: 0,
+        focus() {},
+        contains(el) { return el === this; },
         setAttribute(k, v) { this.attrs[k] = String(v); },
         getAttribute(k) { return this.attrs[k] ?? null; },
         addEventListener(type, fn) { this.listeners[type] = fn; },
@@ -52,8 +67,16 @@ const store = {
     customEmojis: new Map([['party', { name: 'party' }]]),
     messages: new Map(),
     oldestMessageId: new Map(),
+    channelCommands: new Map(),
+    currentChannelId: 'c-1',
     pendingReplyTo: null,
 };
+
+const domById = new Map([
+    ['#msgInput', makeNode('textarea')],
+    ['#commandPopup', makeNode('div')],
+]);
+domById.get('#commandPopup').classList.add('hidden');
 
 const context = vm.createContext({
     store,
@@ -65,7 +88,8 @@ const context = vm.createContext({
     document: {
         createElement: tag => makeNode(tag),
         createTextNode: text => ({ nodeType: 3, text: String(text) }),
-        querySelector: () => null,
+        querySelector: sel => domById.get(sel) || null,
+        addEventListener() {},
     },
 });
 
@@ -106,7 +130,13 @@ async function run() {
     await messagesMod.link(spec => modules[spec]);
     await messagesMod.evaluate();
 
-    const { renderMarkdown, renderMessageItem } = messagesMod.namespace;
+    const {
+        renderMarkdown,
+        renderMessageItem,
+        filterCommands,
+        updateCommandAutocomplete,
+        handleCommandKeydown,
+    } = messagesMod.namespace;
 
     // Bold, italic, bold+italic, nesting, strikethrough
     assert.equal(
@@ -211,6 +241,40 @@ async function run() {
     });
     const humanHtml = toHtml(humanMsg);
     assert.ok(!humanHtml.includes('bot-badge'), `unexpected bot badge in: ${humanHtml}`);
+
+    // Slash command filtering and autocomplete keyboard behavior
+    const cmds = [
+        { name: 'help', description: 'Show help', usage: null, bot_user_id: 'bot-1', bot_username: 'claude-bot' },
+        { name: 'model', description: 'Switch model', usage: '<name>', bot_user_id: 'bot-1', bot_username: 'claude-bot' },
+        { name: 'new', description: 'New chat', usage: null, bot_user_id: 'bot-1', bot_username: 'claude-bot' },
+    ];
+    assert.deepEqual(Array.from(filterCommands(cmds, '/'), c => c.name), ['help', 'model', 'new']);
+    assert.deepEqual(Array.from(filterCommands(cmds, '/m'), c => c.name), ['model']);
+    assert.equal(filterCommands(cmds, '/model sonnet').length, 0);
+    assert.equal(filterCommands(cmds, 'hello').length, 0);
+
+    store.channelCommands.set('c-1', cmds);
+    const msgInput = domById.get('#msgInput');
+    const cmdPopup = domById.get('#commandPopup');
+
+    // Typing "/m" shows popup and Enter completes to "/model " (with trailing space because usage is set)
+    msgInput.value = '/m';
+    updateCommandAutocomplete();
+    assert.equal(cmdPopup.classList.contains('hidden'), false);
+    assert.ok(toHtml(cmdPopup).includes('/model'), toHtml(cmdPopup));
+    assert.ok(toHtml(cmdPopup).includes('<span class="command-usage"><name></span>'), toHtml(cmdPopup));
+    let prevented = false;
+    assert.equal(handleCommandKeydown({ key: 'Enter', shiftKey: false, preventDefault() { prevented = true; } }), true);
+    assert.equal(prevented, true);
+    assert.equal(msgInput.value, '/model ');
+    assert.equal(cmdPopup.classList.contains('hidden'), true);
+
+    // Typing exact "/help" (no args) and pressing Enter lets the message send immediately
+    msgInput.value = '/help';
+    updateCommandAutocomplete();
+    assert.equal(cmdPopup.classList.contains('hidden'), false);
+    assert.equal(handleCommandKeydown({ key: 'Enter', shiftKey: false, preventDefault() {} }), false);
+    assert.equal(cmdPopup.classList.contains('hidden'), true);
 
     console.log('markdown_frontend.cjs: all assertions passed');
 }

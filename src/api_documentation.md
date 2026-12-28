@@ -81,6 +81,10 @@ All endpoints below require `Authorization: Bearer <access_token>` header.
 - `POST /api/channels/{id}/leave`: Leave a channel.
 - `GET /api/channels/{id}/members`: List channel members.
 - `POST /api/channels/{id}/members`: Add/remove members. Body: `{ "add": [...], "remove": [...] }`. Requires channel manager rights: channel owner, or `PERM_ADMIN_ALL`, or `PERM_MANAGE_CHANNELS`.
+- `GET /api/channels/{id}/commands`: List slash commands registered by bots in this channel.
+### Bot Commands
+- `PUT /api/bots/commands`: Replace the authenticated bot's registered slash commands (requires `is_bot = true`). Body: `{ "commands": [{ "name": "help", "description": "...", "usage": "<arg>" (opt) }] }`. Broadcasts `bot_commands_updated`.
+- `GET /api/bots/commands`: List all registered bot commands.
 ### Messages
 - `GET /api/channels/{id}/messages`: List messages. Query: `?before=<message_id>&limit=50`.
 - `POST /api/channels/{id}/messages` requires `PERM_POST_MESSAGES` and channel `can_write`. Supply `content`, `file_id`, or both. The optional fields are `replying_to` and `client_message_id`. Reuse the same `client_message_id` UUID and original body on retries for the same user and channel to receive the existing ID without another broadcast. A different body returns 409.

@@ -1,8 +1,8 @@
 use crate::routes::{
-    admin as admin_routes, auth as auth_routes, call as call_routes, channels as channels_routes,
-    emojis as emojis_routes, files as files_routes, invites as invites_routes,
-    messages as messages_routes, push as push_routes, reactions as reactions_routes,
-    users as users_routes,
+    admin as admin_routes, auth as auth_routes, bots as bots_routes, call as call_routes,
+    channels as channels_routes, emojis as emojis_routes, files as files_routes,
+    invites as invites_routes, messages as messages_routes, push as push_routes,
+    reactions as reactions_routes, users as users_routes,
 };
 use crate::ws;
 use actix_web::web;
@@ -99,6 +99,10 @@ fn configure_api(cfg: &mut web::ServiceConfig, _bridge_enabled: bool) {
                 web::get().to(channels_routes::get_channel_info),
             )
             .route(
+                "/{id}/commands",
+                web::get().to(bots_routes::list_channel_commands),
+            )
+            .route(
                 "/{id}/messages",
                 web::get().to(messages_routes::list_messages),
             )
@@ -165,6 +169,11 @@ fn configure_api(cfg: &mut web::ServiceConfig, _bridge_enabled: bool) {
                 "/users",
                 web::get().to(crate::routes::presence::get_users_presence),
             ),
+    )
+    .service(
+        web::scope("/bots")
+            .route("/commands", web::get().to(bots_routes::list_bot_commands))
+            .route("/commands", web::put().to(bots_routes::set_my_commands)),
     )
     .service(
         web::scope("/invites")

@@ -6,6 +6,7 @@ Async Rust client and bot SDK for Stuffchat.
 - Authenticates via `POST /api/auth/login` with automatic JWT refresh and WebSocket `reauth`.
 - Typed async REST client (`Client`) for messages, replies, edits, deletes, reactions, file upload/download, channels, users, search, and presence.
 - Auto-reconnecting WebSocket runner (`Bot` + `EventHandler` trait, or streaming `Client::connect_ws`) with automatic channel joining, keepalive pings, presence heartbeats, and typing indicators.
+- Slash command registration (`Bot::with_commands` / `Client::register_commands`) so users get `/command` autocomplete recommendations in the frontend, plus `Message::parse_command()`.
 
 ## Creating a Bot Account
 Create a bot account using an admin JWT:

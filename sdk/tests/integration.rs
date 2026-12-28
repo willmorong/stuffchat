@@ -5,7 +5,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
-use stuffchat_bot::{Bot, BotConfig, Client, Context, EventHandler, Message, async_trait};
+use stuffchat_bot::{Bot, BotCommand, BotConfig, Client, Context, EventHandler, Message, async_trait};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Notify};
@@ -22,6 +22,7 @@ fn fake_jwt(sub: &str, exp: i64) -> String {
 struct ServerState {
     refresh_count: AtomicUsize,
     posted_messages: Mutex<Vec<serde_json::Value>>,
+    registered_commands: Mutex<Vec<serde_json::Value>>,
     ws_joined: Mutex<Vec<String>>,
 }
 
@@ -218,6 +219,13 @@ async fn start_mock_server(state: Arc<ServerState>) -> String {
                         state.posted_messages.lock().await.push(parsed);
                         ("200 OK", json!({ "id": "m-reply-1" }).to_string())
                     }
+                    ("PUT", "/api/bots/commands") => {
+                        let parsed: serde_json::Value =
+                            serde_json::from_slice(body_bytes).unwrap_or_default();
+                        let cmds = parsed["commands"].as_array().cloned().unwrap_or_default();
+                        *state.registered_commands.lock().await = cmds.clone();
+                        ("200 OK", json!({ "commands": cmds }).to_string())
+                    }
                     ("POST", "/api/presence/heartbeat") => ("200 OK", "{}".to_string()),
                     _ => ("404 Not Found", json!({"error": "not found"}).to_string()),
                 };
@@ -274,6 +282,10 @@ async fn client_refreshes_on_401_and_bot_auto_joins_and_replies() {
 
     Bot::new(client)
         .with_config(BotConfig::default())
+        .with_commands(vec![
+            BotCommand::new("help", "Show help"),
+            BotCommand::new("model", "Switch model").with_usage("<name>"),
+        ])
         .run_until(handler, async {
             tokio::time::timeout(std::time::Duration::from_secs(5), done.notified())
                 .await
@@ -281,6 +293,13 @@ async fn client_refreshes_on_401_and_bot_auto_joins_and_replies() {
         })
         .await
         .expect("bot run");
+
+    let registered = state.registered_commands.lock().await;
+    assert_eq!(registered.len(), 2);
+    assert_eq!(registered[0]["name"], "help");
+    assert_eq!(registered[1]["name"], "model");
+    assert_eq!(registered[1]["usage"], "<name>");
+    drop(registered);
 
     assert_eq!(*state.ws_joined.lock().await, vec!["c-1".to_string()]);
     // Self message m-self was ignored; only m-user was dispatched

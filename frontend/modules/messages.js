@@ -1316,6 +1316,7 @@ export async function sendMessage() {
     }
 
     if (!content && !file_id) return;
+    hideCommandPopup();
     $('#msgInput').value = '';
     $('#msgInput').placeholder = ' '; // Reset placeholder
     fileInput.value = '';
@@ -1353,4 +1354,191 @@ export async function deleteMessage(m) {
     try {
         await apiFetch(`/api/messages/${m.id}`, { method: 'DELETE' });
     } catch (e) { alert('Delete failed: ' + e.message); }
+}
+
+// --- Bot Slash Command Autocomplete ---
+
+let commandMatches = [];
+let commandActiveIndex = 0;
+let commandNavigated = false;
+
+export function filterCommands(commands, inputValue) {
+    if (!Array.isArray(commands) || !commands.length || typeof inputValue !== 'string') return [];
+    const m = inputValue.match(/^\/([a-z0-9_-]*)$/i);
+    if (!m) return [];
+    const q = m[1].toLowerCase();
+    const matched = commands.filter(cmd => !q || (cmd.name || '').toLowerCase().includes(q));
+    return matched.sort((a, b) => {
+        const an = (a.name || '').toLowerCase();
+        const bn = (b.name || '').toLowerCase();
+        const aStarts = q ? (an.startsWith(q) ? 0 : 1) : 0;
+        const bStarts = q ? (bn.startsWith(q) ? 0 : 1) : 0;
+        if (aStarts !== bStarts) return aStarts - bStarts;
+        return an.localeCompare(bn) || (a.bot_username || '').localeCompare(b.bot_username || '');
+    });
+}
+
+export async function fetchChannelCommands(channelId) {
+    if (!channelId) return [];
+    try {
+        const list = await apiFetch(`/api/channels/${encodeURIComponent(channelId)}/commands`);
+        const commands = Array.isArray(list) ? list : [];
+        if (store.channelCommands) {
+            store.channelCommands.set(channelId, commands);
+        }
+        if (channelId === store.currentChannelId) {
+            updateCommandAutocomplete();
+        }
+        return commands;
+    } catch (e) {
+        console.warn('Failed to fetch channel commands', e);
+        return [];
+    }
+}
+
+export function hideCommandPopup() {
+    commandMatches = [];
+    commandActiveIndex = 0;
+    commandNavigated = false;
+    const popup = $('#commandPopup');
+    if (popup) {
+        popup.classList.add('hidden');
+        popup.replaceChildren();
+    }
+}
+
+function applyCommand(cmd) {
+    const input = $('#msgInput');
+    if (!input || !cmd) return;
+    const text = cmd.usage ? `/${cmd.name} ` : `/${cmd.name}`;
+    input.value = text;
+    if (typeof input.selectionStart === 'number') {
+        input.selectionStart = input.selectionEnd = text.length;
+    }
+    hideCommandPopup();
+    input.focus();
+}
+
+function renderCommandPopup() {
+    const popup = $('#commandPopup');
+    if (!popup) return;
+    if (!commandMatches.length) {
+        hideCommandPopup();
+        return;
+    }
+
+    const rows = commandMatches.map((cmd, idx) => {
+        const isActive = idx === commandActiveIndex;
+        const leftChildren = [
+            el('span', { class: 'command-name' }, `/${cmd.name}`),
+            cmd.usage ? el('span', { class: 'command-usage' }, cmd.usage) : null,
+        ];
+        const info = el('div', { class: 'command-info' }, [
+            el('div', { class: 'command-header' }, leftChildren),
+            cmd.description ? el('div', { class: 'command-desc' }, cmd.description) : null,
+        ]);
+        const botTag = el('div', { class: 'command-bot' }, [
+            el('span', {}, cmd.bot_username || 'bot'),
+            el('span', { class: 'bot-badge' }, 'BOT'),
+        ]);
+        const item = el('div', {
+            class: 'command-item' + (isActive ? ' active' : ''),
+            role: 'option',
+            'aria-selected': isActive ? 'true' : 'false',
+            onmouseenter: () => {
+                if (commandActiveIndex !== idx) {
+                    commandActiveIndex = idx;
+                    renderCommandPopup();
+                }
+            },
+            onmousedown: (e) => {
+                e.preventDefault();
+                applyCommand(cmd);
+            },
+        }, [info, botTag]);
+        return item;
+    });
+
+    popup.replaceChildren(...rows);
+    popup.classList.remove('hidden');
+}
+
+export function updateCommandAutocomplete() {
+    const input = $('#msgInput');
+    const popup = $('#commandPopup');
+    if (!input || !popup) return;
+
+    const commands = store.channelCommands?.get(store.currentChannelId) || [];
+    const matches = filterCommands(commands, input.value);
+    if (!matches.length) {
+        hideCommandPopup();
+        return;
+    }
+    commandMatches = matches;
+    commandActiveIndex = Math.min(commandActiveIndex, matches.length - 1);
+    commandNavigated = false;
+    renderCommandPopup();
+}
+
+export function handleCommandKeydown(e) {
+    const popup = $('#commandPopup');
+    if (!popup || popup.classList.contains('hidden') || !commandMatches.length) {
+        return false;
+    }
+
+    if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        commandActiveIndex = (commandActiveIndex + 1) % commandMatches.length;
+        commandNavigated = true;
+        renderCommandPopup();
+        return true;
+    }
+    if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        commandActiveIndex = (commandActiveIndex - 1 + commandMatches.length) % commandMatches.length;
+        commandNavigated = true;
+        renderCommandPopup();
+        return true;
+    }
+    if (e.key === 'Escape') {
+        e.preventDefault();
+        hideCommandPopup();
+        return true;
+    }
+    if (e.key === 'Tab') {
+        e.preventDefault();
+        applyCommand(commandMatches[commandActiveIndex]);
+        return true;
+    }
+    if (e.key === 'Enter' && !e.shiftKey) {
+        const active = commandMatches[commandActiveIndex];
+        const input = $('#msgInput');
+        const exactNoArgs = active && !active.usage && !commandNavigated &&
+            input && input.value.trim().toLowerCase() === `/${active.name}`;
+        if (exactNoArgs) {
+            hideCommandPopup();
+            return false;
+        }
+        e.preventDefault();
+        applyCommand(active);
+        return true;
+    }
+    return false;
+}
+
+export function initCommandAutocomplete() {
+    const input = $('#msgInput');
+    const popup = $('#commandPopup');
+    if (!input || !popup) return;
+
+    input.addEventListener('input', () => {
+        commandActiveIndex = 0;
+        updateCommandAutocomplete();
+    });
+
+    document.addEventListener('click', (e) => {
+        if (!popup.contains(e.target) && e.target !== input) {
+            hideCommandPopup();
+        }
+    });
 }

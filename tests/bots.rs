@@ -173,3 +173,155 @@ async fn admin_can_toggle_is_bot_via_patch_and_logs_change() {
         .expect("user.updated log");
     assert_eq!(updated_log["action_info"]["changes"], json!({ "is_bot": true }));
 }
+
+#[actix_web::test]
+async fn bot_can_register_and_replace_slash_commands_scoped_by_channel_membership() {
+    let ctx = test_context().await;
+    permissions::seed_default_roles(&ctx.db)
+        .await
+        .expect("seed roles");
+
+    insert_user(&ctx.db, "admin-1", "admin").await;
+    insert_user(&ctx.db, "user-1", "alice").await;
+    insert_role(&ctx.db, "role-admin", "admin").await;
+    grant_role(&ctx.db, "admin-1", "role-admin").await;
+
+    insert_channel(&ctx.db, "chan-public", "general", "admin-1", false).await;
+    // Private channel where only admin-1 and alice are members (bot is NOT a member)
+    sqlx::query(
+        "INSERT INTO channels(id, name, is_voice, is_private, created_by, created_at)
+         VALUES ('chan-private', 'secret', 0, 1, 'admin-1', ?)",
+    )
+    .bind(chrono::Utc::now())
+    .execute(&ctx.db.0)
+    .await
+    .expect("insert private channel");
+    for (chan, uid) in [
+        ("chan-public", "user-1"),
+        ("chan-private", "admin-1"),
+        ("chan-private", "user-1"),
+    ] {
+        sqlx::query(
+            "INSERT INTO channel_members(channel_id, user_id, can_read, can_write, can_manage)
+             VALUES (?, ?, 1, 1, 0)",
+        )
+        .bind(chan)
+        .bind(uid)
+        .execute(&ctx.db.0)
+        .await
+        .expect("insert membership");
+    }
+
+    let admin_token = auth_token(&ctx.cfg, "admin-1");
+    let alice_token = auth_token(&ctx.cfg, "user-1");
+    let app = test::init_service(
+        App::new()
+            .app_data(web::Data::new(ctx.cfg.clone()))
+            .app_data(web::Data::new(ctx.db.clone()))
+            .app_data(web::Data::new(ctx.chat_server.clone()))
+            .app_data(web::Data::new(None::<stuffchat::push::PushRelayRuntime>))
+            .configure(|cfg| stuffchat::app::configure(cfg, true)),
+    )
+    .await;
+
+    // Non-bot user cannot register commands
+    let forbidden_req = test::TestRequest::put()
+        .uri("/api/bots/commands")
+        .insert_header(("Authorization", format!("Bearer {alice_token}")))
+        .set_json(json!({
+            "commands": [{ "name": "help", "description": "Help" }]
+        }))
+        .to_request();
+    assert_eq!(
+        test::call_service(&app, forbidden_req).await.status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Create bot (auto-joins chan-public, NOT chan-private)
+    let create_req = test::TestRequest::post()
+        .uri("/api/admin/bots")
+        .insert_header(("Authorization", format!("Bearer {admin_token}")))
+        .set_json(json!({ "username": "agent-bot", "password": "password123" }))
+        .to_request();
+    let created: Value = test::read_body_json(test::call_service(&app, create_req).await).await;
+    let bot_id = created["id"].as_str().expect("bot id").to_string();
+    let bot_token = auth_token(&ctx.cfg, &bot_id);
+
+    // Invalid command name rejected
+    let bad_req = test::TestRequest::put()
+        .uri("/api/bots/commands")
+        .insert_header(("Authorization", format!("Bearer {bot_token}")))
+        .set_json(json!({
+            "commands": [{ "name": "bad name!", "description": "Nope" }]
+        }))
+        .to_request();
+    assert_eq!(
+        test::call_service(&app, bad_req).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // Register /help, /new, /model (leading slash normalized)
+    let reg_req = test::TestRequest::put()
+        .uri("/api/bots/commands")
+        .insert_header(("Authorization", format!("Bearer {bot_token}")))
+        .set_json(json!({
+            "commands": [
+                { "name": "/help", "description": "Show help" },
+                { "name": "new", "description": "Start fresh" },
+                { "name": "/Model", "description": "Switch model", "usage": "<name>" }
+            ]
+        }))
+        .to_request();
+    let reg_resp = test::call_service(&app, reg_req).await;
+    assert_eq!(reg_resp.status(), StatusCode::OK);
+    let reg_body: Value = test::read_body_json(reg_resp).await;
+    assert_eq!(reg_body["commands"].as_array().unwrap().len(), 3);
+    assert_eq!(reg_body["commands"][2]["name"], "model");
+    assert_eq!(reg_body["commands"][2]["usage"], "<name>");
+
+    // Alice sees bot's commands in chan-public
+    let pub_cmds_req = test::TestRequest::get()
+        .uri("/api/channels/chan-public/commands")
+        .insert_header(("Authorization", format!("Bearer {alice_token}")))
+        .to_request();
+    let pub_cmds: Vec<Value> =
+        test::read_body_json(test::call_service(&app, pub_cmds_req).await).await;
+    let names: Vec<&str> = pub_cmds
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["help", "model", "new"]);
+    assert_eq!(pub_cmds[0]["bot_username"], "agent-bot");
+
+    // Alice does NOT see bot's commands in chan-private (bot isn't a member)
+    let priv_cmds_req = test::TestRequest::get()
+        .uri("/api/channels/chan-private/commands")
+        .insert_header(("Authorization", format!("Bearer {alice_token}")))
+        .to_request();
+    let priv_cmds: Vec<Value> =
+        test::read_body_json(test::call_service(&app, priv_cmds_req).await).await;
+    assert!(priv_cmds.is_empty());
+
+    // Declarative replacement removes omitted commands
+    let replace_req = test::TestRequest::put()
+        .uri("/api/bots/commands")
+        .insert_header(("Authorization", format!("Bearer {bot_token}")))
+        .set_json(json!({
+            "commands": [{ "name": "help", "description": "Updated help" }]
+        }))
+        .to_request();
+    assert_eq!(
+        test::call_service(&app, replace_req).await.status(),
+        StatusCode::OK
+    );
+
+    let after_req = test::TestRequest::get()
+        .uri("/api/channels/chan-public/commands")
+        .insert_header(("Authorization", format!("Bearer {alice_token}")))
+        .to_request();
+    let after_cmds: Vec<Value> =
+        test::read_body_json(test::call_service(&app, after_req).await).await;
+    assert_eq!(after_cmds.len(), 1);
+    assert_eq!(after_cmds[0]["name"], "help");
+    assert_eq!(after_cmds[0]["description"], "Updated help");
+}

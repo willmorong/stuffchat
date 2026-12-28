@@ -2,7 +2,7 @@ import { store } from './store.js';
 import { toWsUrl, $, truncateId, playNotificationSound } from './utils.js';
 import { refreshTokens } from './api.js';
 import { fetchUser } from './users.js';
-import { renderMessages, renderMessageItem, isScrolledToBottom, scrollToBottom, updateMessageReactions } from './messages.js';
+import { renderMessages, renderMessageItem, isScrolledToBottom, scrollToBottom, updateMessageReactions, fetchChannelCommands } from './messages.js';
 import {
     updateCallUI,
     handleSignal,
@@ -429,6 +429,12 @@ export function handleWsMessage(ev) {
             }
             // Refresh members modal if it happens to be open
             import('./presence.js').then(m => m.refreshMembersModalIfOpen());
+            break;
+        }
+        case 'bot_commands_updated': {
+            if (store.currentChannelId) {
+                fetchChannelCommands(store.currentChannelId);
+            }
             break;
         }
         default: break;

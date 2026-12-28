@@ -1,6 +1,6 @@
 use crate::client::Client;
 use crate::error::{Error, Result};
-use crate::models::{Event, Message, PresenceStatus, Reaction};
+use crate::models::{BotCommand, Event, Message, PresenceStatus, Reaction};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use futures_util::{SinkExt, StreamExt};
@@ -150,6 +150,7 @@ pub trait EventHandler: Send + Sync {
 pub struct Bot {
     client: Client,
     config: BotConfig,
+    commands: Option<Vec<BotCommand>>,
 }
 
 impl Bot {
@@ -157,6 +158,7 @@ impl Bot {
         Self {
             client,
             config: BotConfig::default(),
+            commands: None,
         }
     }
 
@@ -167,6 +169,12 @@ impl Bot {
 
     pub fn ignore_self(mut self, ignore: bool) -> Self {
         self.config.ignore_self = ignore;
+        self
+    }
+
+    /// Register these slash commands with the server when the bot starts.
+    pub fn with_commands(mut self, commands: Vec<BotCommand>) -> Self {
+        self.commands = Some(commands);
         self
     }
 
@@ -184,6 +192,9 @@ impl Bot {
         H: EventHandler,
         F: Future<Output = ()>,
     {
+        if let Some(commands) = &self.commands {
+            self.client.register_commands(commands).await?;
+        }
         let mut conn = self.client.connect_ws(self.config.clone()).await;
         let ctx = conn.context();
         let ignore_self = self.config.ignore_self;

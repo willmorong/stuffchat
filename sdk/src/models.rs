@@ -68,6 +68,44 @@ pub struct Reaction {
     pub count: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BotCommand {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<String>,
+}
+
+impl BotCommand {
+    pub fn new(name: impl Into<String>, description: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            description: description.into(),
+            usage: None,
+        }
+    }
+
+    pub fn with_usage(mut self, usage: impl Into<String>) -> Self {
+        self.usage = Some(usage.into());
+        self
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChannelCommand {
+    pub name: String,
+    pub description: String,
+    pub usage: Option<String>,
+    pub bot_user_id: String,
+    pub bot_username: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct RegisterCommandsResponse {
+    pub commands: Vec<BotCommand>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
     pub id: String,
@@ -86,6 +124,26 @@ pub struct Message {
     pub replying_to: Option<String>,
     #[serde(default)]
     pub reactions: Vec<Reaction>,
+}
+
+impl Message {
+    /// If the message starts with a `/command`, returns `(command_name, trimmed_args)`.
+    pub fn parse_command(&self) -> Option<(&str, &str)> {
+        let trimmed = self.content.as_deref()?.trim();
+        let rest = trimmed.strip_prefix('/')?;
+        let (name, args) = match rest.find(char::is_whitespace) {
+            Some(idx) => (&rest[..idx], rest[idx..].trim()),
+            None => (rest, ""),
+        };
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return None;
+        }
+        Some((name, args))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -235,6 +293,9 @@ pub enum Event {
     UserUpdated {
         user_id: String,
     },
+    BotCommandsUpdated {
+        bot_user_id: String,
+    },
     ReauthOk {
         expires_at: i64,
     },
@@ -336,6 +397,16 @@ impl Event {
                 }
                 let p: Payload = serde_json::from_value(value)?;
                 Ok(Event::UserUpdated { user_id: p.user_id })
+            }
+            "bot_commands_updated" => {
+                #[derive(Deserialize)]
+                struct Payload {
+                    bot_user_id: String,
+                }
+                let p: Payload = serde_json::from_value(value)?;
+                Ok(Event::BotCommandsUpdated {
+                    bot_user_id: p.bot_user_id,
+                })
             }
             "reauth_ok" => {
                 #[derive(Deserialize)]

@@ -2,7 +2,7 @@ import { store } from './store.js';
 import { apiFetch } from './api.js';
 import { $, el, textIf, setIf, truncateId } from './utils.js';
 import { updateCallUI } from './voice.js';
-import { renderMessages, fetchMessagesPage, enableComposer } from './messages.js';
+import { renderMessages, fetchMessagesPage, enableComposer, hideCommandPopup, fetchChannelCommands } from './messages.js';
 import { fetchPresenceForUsers } from './presence.js';
 import { prefetchUsers, fetchAllUsers } from './users.js';
 
@@ -80,8 +80,10 @@ export async function selectChannel(channelId, opts = {}) {
         }
     }
     store.currentChannelId = channelId;
+    hideCommandPopup();
     renderChannelList();
     updateCallUI();
+    fetchChannelCommands(channelId);
 
     const ch = store.channels.find(c => c.id === channelId);
     $('#channelName').textContent = ch ? (ch.is_voice ? '' : '# ') + ch.name : 'Channel';

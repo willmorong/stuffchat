@@ -33,8 +33,9 @@ pub use async_trait::async_trait;
 pub use client::Client;
 pub use error::{Error, Result};
 pub use models::{
-    AuthResponse, Channel, ChannelMember, Event, Me, Message, PresenceStatus, Reaction,
-    RoleSummary, SearchHit, SearchResponse, SendMessageRequest, User, UserPresence,
+    AuthResponse, BotCommand, Channel, ChannelCommand, ChannelMember, Event, Me, Message,
+    PresenceStatus, Reaction, RoleSummary, SearchHit, SearchResponse, SendMessageRequest, User,
+    UserPresence,
 };
 pub use ws::{Bot, BotConfig, Context, EventHandler, WsConnection};
 
@@ -97,5 +98,40 @@ mod tests {
 
         let unknown = Event::parse(r#"{"type":"future_event","foo":42}"#).expect("parse unknown");
         assert!(matches!(unknown, Event::Unknown(_)));
+
+        let cmds_updated = Event::parse(r#"{"type":"bot_commands_updated","bot_user_id":"bot-1"}"#)
+            .expect("parse bot_commands_updated");
+        assert!(matches!(
+            cmds_updated,
+            Event::BotCommandsUpdated { bot_user_id } if bot_user_id == "bot-1"
+        ));
+    }
+
+    #[test]
+    fn parses_slash_commands_from_messages() {
+        let make = |content: Option<&str>| Message {
+            id: "m1".into(),
+            channel_id: "c1".into(),
+            user_id: "u1".into(),
+            content: content.map(str::to_owned),
+            file_url: None,
+            filename: None,
+            file_size: None,
+            file_mime: None,
+            preview_url: None,
+            created_at: chrono::Utc::now(),
+            edited_at: None,
+            replying_to: None,
+            reactions: vec![],
+        };
+
+        assert_eq!(make(Some("/help")).parse_command(), Some(("help", "")));
+        assert_eq!(
+            make(Some("/model claude-sonnet-4")).parse_command(),
+            Some(("model", "claude-sonnet-4"))
+        );
+        assert_eq!(make(Some("  /new  ")).parse_command(), Some(("new", "")));
+        assert_eq!(make(Some("hello world")).parse_command(), None);
+        assert_eq!(make(Some("/")).parse_command(), None);
     }
 }
