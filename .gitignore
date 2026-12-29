@@ -8,9 +8,11 @@ desktop/dist/
 .DS_Store
 Cargo.lock
 bridge/.env
-bridge/__pycache__/
+bridge/config.toml
 Cargo.lock
 *.pyc
-relay/target/*
+bridge/target/*
+sdk/target/*
+relay/
 *.p8
 config.toml

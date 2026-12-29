@@ -1,1 +1,0 @@
-"""Stuffchat Discord bridge package."""
