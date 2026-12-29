@@ -271,7 +271,26 @@ async function saveUserInfo() {
             })
         });
         await loadAdminData();
+        setStatus('User info saved.');
     } catch (e) {
+        setStatus(e.message, true);
+    }
+}
+
+async function toggleUserBot() {
+    const userId = $('#adminUserSelect').value;
+    const checkbox = $('#adminIsBot');
+    if (!userId || !checkbox) return;
+    const is_bot = !!checkbox.checked;
+    try {
+        await apiFetch(`/api/admin/users/${encodeURIComponent(userId)}`, {
+            method: 'PATCH',
+            body: JSON.stringify({ is_bot })
+        });
+        await loadAdminData();
+        setStatus(is_bot ? 'Marked user as bot.' : 'Removed bot status.');
+    } catch (e) {
+        checkbox.checked = !is_bot;
         setStatus(e.message, true);
     }
 }
@@ -360,6 +379,7 @@ export function bindAdminEvents() {
     $('#btnAdminRefreshLogs').addEventListener('click', loadAdminData);
     $('#adminUserSelect').addEventListener('change', renderSelectedUser);
     $('#adminNewPassword').addEventListener('input', () => setPasswordStatus(''));
+    $('#adminIsBot')?.addEventListener('change', toggleUserBot);
 
     $('#btnAdminSaveUser').addEventListener('click', saveUserInfo);
     $('#btnAdminSetPassword').addEventListener('click', setUserPassword);
